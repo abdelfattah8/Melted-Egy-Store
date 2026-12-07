@@ -153,8 +153,6 @@ export function CartProvider({ children }) {
   const deliveryFee     = cartItems.length > 0 ? DELIVERY_FEE : 0
   const total           = subtotal + deliveryFee
   const itemCount       = cartItems.reduce((s, i) => s + i.quantity, 0)
-  const requiresDeposit = subtotal > 1000
-  const depositAmount   = requiresDeposit ? Math.ceil(subtotal * 0.3) : 0
 
   const { discountAmount: offerDiscount, finalDeliveryFee: offerDeliveryFee } =
     computeOfferResult(appliedOffer, cartItems, deliveryFee)
@@ -168,7 +166,6 @@ export function CartProvider({ children }) {
       cartItems, cartOpen, setCartOpen,
       addToCart, addToCartWithExtras, removeFromCart, updateQuantity, clearCart, addBoxToCart,
       subtotal, deliveryFee, total, itemCount,
-      requiresDeposit, depositAmount,
       appliedOffer, applyOffer, removeOffer,
       offerDiscount, offerDeliveryFee,
       appliedPromo, applyPromo, removePromo, promoDiscount,

@@ -58,9 +58,24 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // ORDERS — anyone can create (guest checkout), users see own, admin sees all
+    // Helper: every new order carries the 50% deposit split, computed from its own total.
+    // deposit = round(total / 2) (half rounds up, same as the client's Math.round),
+    // remaining = total - deposit, and it starts as pending_payment awaiting receipt review.
+    // Only applies on create — existing orders are never re-validated.
+    function validNewOrder() {
+      let o = request.resource.data;
+      return o.requiresDeposit == true
+        && o.status == 'pending_payment'
+        && o.total is number && o.total >= 0
+        && o.depositAmount is int
+        && o.depositAmount == math.round(float(o.total) / 2.0)
+        && o.remainingAmount is number
+        && float(o.remainingAmount) == float(o.total) - float(o.depositAmount);
+    }
+
+    // ORDERS — anyone can create (guest checkout) a valid deposit order, users see own, admin sees all
     match /orders/{orderId} {
-      allow create: if true;
+      allow create: if validNewOrder();
       allow read:   if request.auth != null && (resource.data.userId == request.auth.uid || isAdmin());
       allow update: if isAdmin();
       allow delete: if isAdmin();

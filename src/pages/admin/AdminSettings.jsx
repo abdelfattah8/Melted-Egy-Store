@@ -52,12 +52,12 @@ export default function AdminSettings() {
           <div className="form-group">
             <label className="form-label">Vodafone Cash Number</label>
             <input placeholder="01xxxxxxxxx" value={form.transferNumber} onChange={set('transferNumber')} />
-            <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 5 }}>Shown for Cash on Delivery deposit (orders over 1,000 EGP)</p>
+            <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 5 }}>Shown at checkout for the 50% deposit transfer</p>
           </div>
           <div className="form-group">
             <label className="form-label">InstaPay Account</label>
             <input placeholder="01xxxxxxxxx or @username" value={form.instapayAccount} onChange={set('instapayAccount')} />
-            <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 5 }}>Shown to customers who pay by Visa / InstaPay</p>
+            <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 5 }}>Shown at checkout for the 50% deposit transfer</p>
           </div>
           <div className="form-group">
             <label className="form-label">Delivery Fee (EGP)</label>
@@ -80,9 +80,9 @@ export default function AdminSettings() {
         <div className="alert alert-info">
           <div style={{ lineHeight: 2 }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faMoneyBill} style={{ fontSize: 14 }} /></span>
-            <strong>Cash on Delivery</strong> + order &gt; 1,000 EGP → 30% deposit required<br />
+            <strong>Every order</strong> → 50% deposit paid now via InstaPay / wallet, with receipt upload<br />
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 14 }} /></span>
-            <strong>Visa / InstaPay</strong> → no deposit, full payment via InstaPay<br />
+            <strong>Remaining 50%</strong> → paid on delivery by cash, InstaPay or wallet (customer's choice)<br />
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faComment} style={{ fontSize: 14 }} /></span>
             <strong>Order changes</strong> → customer contacts you via WhatsApp
           </div>

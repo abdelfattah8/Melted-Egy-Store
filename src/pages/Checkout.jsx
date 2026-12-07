@@ -9,6 +9,7 @@ import { db, storage } from '../firebase/config.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useCart, cartLineKey, itemUnitPrice } from '../context/CartContext.jsx'
 import SEO from '../components/SEO.jsx'
+import { calcDeposit, REMAINING_METHOD_LABELS } from '../utils/orderFormat.js'
 import toast from 'react-hot-toast'
 
 function validateForm(form) {
@@ -96,7 +97,7 @@ function uploadErrorMessage(err) {
 
 export default function Checkout() {
   const { currentUser, userData } = useAuth()
-  const { cartItems, subtotal, deliveryFee, requiresDeposit, depositAmount, clearCart, updateQuantity, removeFromCart, appliedOffer, removeOffer, offerDiscount, offerDeliveryFee, appliedPromo, applyPromo, removePromo, promoDiscount } = useCart()
+  const { cartItems, subtotal, deliveryFee, clearCart, updateQuantity, removeFromCart, appliedOffer, removeOffer, offerDiscount, offerDeliveryFee, appliedPromo, applyPromo, removePromo, promoDiscount } = useCart()
   const navigate = useNavigate()
 
   const [city,           setCity]           = useState(userData?.city || 'cairo')
@@ -119,15 +120,12 @@ export default function Checkout() {
     address: userData?.address || '',
   })
 
-  const needsDeposit       = requiresDeposit && paymentMethod === 'cash'
-  const needsTransferUpload = paymentMethod === 'instapay' || paymentMethod === 'wallet'
-
-  const getOrderStatus = () => (needsDeposit || needsTransferUpload) ? 'pending_payment' : 'confirmed'
-
   // Promo and offer are mutually exclusive — applying one removes the other.
   const effectiveDiscount    = appliedPromo ? promoDiscount : offerDiscount
   const effectiveDeliveryFee = appliedPromo ? deliveryFee  : offerDeliveryFee
   const discountedTotal      = Math.max(0, subtotal - effectiveDiscount) + effectiveDeliveryFee
+  // Every order needs a 50% deposit (display only — re-derived from the verified total on submit)
+  const { deposit: depositAmount, remaining: remainingAmount } = calcDeposit(discountedTotal)
 
   useEffect(() => {
     if (userData) {
@@ -146,9 +144,6 @@ export default function Checkout() {
     }
     loadSettings()
   }, [])
-
-  // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { setDepositFile(null); setDepositPreview(null) }, [paymentMethod])
 
   function handleQtyChange(item, delta) {
     const newQty = item.quantity + delta
@@ -208,12 +203,13 @@ export default function Checkout() {
     const errs = validateForm(form)
     setFormErrors(errs)
     if (Object.keys(errs).length) { toast.error('Please fix the errors below'); return }
-    if ((needsDeposit || needsTransferUpload) && !depositFile) { toast.error('Please upload your payment receipt'); return }
+    if (!depositFile) { toast.error('Please upload your deposit transfer receipt'); return }
 
     setLoading(true)
     const allIds = [...new Set([...cartItems.map(i => i.id), ...(appliedOffer?.selectedItems || []).map(s => s.id)])]
     const newOrderRef = doc(collection(db, 'orders'))
     let stockErrors = []
+    let placed = null   // verified totals, passed to the confirmation screen
 
     // Upload the payment proof BEFORE creating the order. The order id is generated
     // client-side above, so we can write to deposits/{orderId}/{file} up front. This avoids a
@@ -226,7 +222,7 @@ export default function Checkout() {
     // and being treated as a failed upload. Instead we persist the storage PATH on the order
     // and let the admin panel resolve the URL (the admin is authenticated and may read).
     let paymentProofPath = null
-    if ((needsDeposit || needsTransferUpload) && depositFile) {
+    if (depositFile) {
       try {
         const toUpload    = await compressImage(depositFile)
         const contentType = toUpload.type === 'image/png' ? 'image/png' : 'image/jpeg'
@@ -334,7 +330,10 @@ export default function Checkout() {
         const verifiedEffectiveDiscount = appliedPromo ? verifiedPromoDiscount : (offerStillValid ? verifiedOfferDiscount : 0)
         const verifiedEffectiveDelivery = appliedPromo ? deliveryFee           : (offerStillValid ? verifiedDelivery : deliveryFee)
         const verifiedTotal   = Math.max(0, verifiedSubtotal - verifiedEffectiveDiscount) + verifiedEffectiveDelivery
-        const verifiedDeposit = needsDeposit ? Math.ceil(verifiedSubtotal * 0.3) : 0
+        // 50% deposit on EVERY order, recomputed from the verified total — never from the
+        // client-displayed amount. Firestore rules re-check this split on create.
+        const { deposit: verifiedDeposit, remaining: verifiedRemaining } = calcDeposit(verifiedTotal)
+        placed = { total: verifiedTotal, depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining }
 
         const orderData = {
           userId: currentUser?.uid || null, isGuest: !currentUser,
@@ -353,9 +352,9 @@ export default function Checkout() {
               }
             : null,
           appliedPromo: appliedPromo ? { id: appliedPromo.id, code: appliedPromo.code, discountPercent: appliedPromo.discountPercent, discountAmount: verifiedPromoDiscount } : null,
-          discountAmount: verifiedEffectiveDiscount, paymentMethod, requiresDeposit: needsDeposit, depositAmount: verifiedDeposit,
-          depositStatus: (needsDeposit || needsTransferUpload) ? 'submitted' : 'not_required', paymentProofPath,
-          orderNote: orderNote.trim() || null, deliveryDate: deliveryDate || null, status: getOrderStatus(), createdAt: serverTimestamp(),
+          discountAmount: verifiedEffectiveDiscount, paymentMethod, requiresDeposit: true,
+          depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining, depositStatus: 'submitted', paymentProofPath,
+          orderNote: orderNote.trim() || null, deliveryDate: deliveryDate || null, status: 'pending_payment', createdAt: serverTimestamp(),
         }
 
         txn.set(newOrderRef, orderData)
@@ -374,7 +373,7 @@ export default function Checkout() {
 
       clearCart(); removeOffer(); removePromo()
       toast.success('Order placed successfully! 🎉')
-      navigate('/order-success', { state: { orderId: newOrderRef.id, requiresDeposit: needsDeposit || needsTransferUpload, paymentMethod } })
+      navigate('/order-success', { state: { orderId: newOrderRef.id, requiresDeposit: true, paymentMethod, ...placed } })
     } catch (err) {
       if (err.isStockError) stockErrors.forEach(msg => toast.error(msg, { duration: 5000 }))
       else if (err.isPromoError) { removePromo(); toast.error(err.promoMsg, { duration: 5000 }) }
@@ -554,17 +553,13 @@ export default function Checkout() {
           {/* Payment Method */}
           <div className="checkout-section">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 18, color: 'var(--brown)' }} /> Payment Method</h3>
+            <p style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 12 }}>How will you pay the remaining 50% on delivery?</p>
             <div className="payment-options">
               <div className={`payment-option ${paymentMethod === 'cash' ? 'selected' : ''}`} onClick={() => setPaymentMethod('cash')}>
                 <div className="payment-option-radio">{paymentMethod === 'cash' && <div className="radio-dot" />}</div>
                 <div>
                   <div className="payment-option-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faMoneyBill} style={{ fontSize: 15 }} /> Cash on Delivery</div>
-                  <div className="payment-option-sub">Pay when your order arrives</div>
-                  {paymentMethod === 'cash' && requiresDeposit && (
-                    <div className="payment-option-note" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> Orders over 1,000 EGP require a 30% deposit first
-                    </div>
-                  )}
+                  <div className="payment-option-sub">Pay the remaining 50% in cash when your order arrives</div>
                 </div>
               </div>
 
@@ -572,12 +567,7 @@ export default function Checkout() {
                 <div className="payment-option-radio">{paymentMethod === 'instapay' && <div className="radio-dot" />}</div>
                 <div>
                   <div className="payment-option-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 15 }} /> InstaPay</div>
-                  <div className="payment-option-sub">Transfer the full amount via InstaPay — upload your receipt</div>
-                  {paymentMethod === 'instapay' && (
-                    <div className="payment-option-note" style={{ color: '#2E7D32', background: '#E8F5E9', borderColor: '#C8E6C9', display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 12 }} /> Order confirmed after we verify your transfer
-                    </div>
-                  )}
+                  <div className="payment-option-sub">Pay the remaining 50% via InstaPay on delivery</div>
                 </div>
               </div>
 
@@ -585,90 +575,46 @@ export default function Checkout() {
                 <div className="payment-option-radio">{paymentMethod === 'wallet' && <div className="radio-dot" />}</div>
                 <div>
                   <div className="payment-option-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faWallet} style={{ fontSize: 15 }} /> Wallet \ محفظة (Vodafone Cash)</div>
-                  <div className="payment-option-sub">Transfer via mobile wallet — upload your receipt</div>
-                  {paymentMethod === 'wallet' && (
-                    <div className="payment-option-note" style={{ color: '#2E7D32', background: '#E8F5E9', borderColor: '#C8E6C9', display: 'flex', alignItems: 'center', gap: 5 }}>
-                      <FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 12 }} /> Order confirmed after we verify your transfer
-                    </div>
-                  )}
+                  <div className="payment-option-sub">Pay the remaining 50% by mobile wallet transfer on delivery</div>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Deposit for cash > 1000 EGP */}
-          {needsDeposit && (
-            <div className="checkout-section">
-              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}><FontAwesomeIcon icon={faWallet} style={{ fontSize: 18, color: 'var(--brown)' }} /> Deposit Required</h3>
-              <div className="deposit-box">
-                <h4 style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 15 }} /> Order total exceeds 1,000 EGP</h4>
-                <p>A 30% deposit is required to confirm your order</p>
-                <div className="deposit-amount">{depositAmount} EGP</div>
-                <p>Out of subtotal: {subtotal} EGP</p>
-              </div>
-              {settings.transferNumber && (
-                <div className="transfer-box">
-                  <span>Transfer to (Vodafone Cash / Wallet):</span>
-                  <strong>{settings.transferNumber}</strong>
-                </div>
-              )}
-              {settings.instapayAccount && (
-                <div className="transfer-box" style={{ marginTop: 8, background: 'var(--brown-light)' }}>
-                  <span>Or via InstaPay:</span>
-                  <strong>{settings.instapayAccount}</strong>
-                </div>
-              )}
-              <p style={{ fontSize: 13, color: 'var(--text-light)', margin: '20px 0 8px' }}>Upload transfer receipt:</p>
-              <label className="upload-area-v2">
-                <input type="file" accept="image/*" onChange={handleReceiptFile} style={{ display: 'none' }} />
-                {depositPreview
-                  ? <img src={depositPreview} alt="receipt" style={{ maxWidth: '100%', maxHeight: 200, borderRadius: 10, display: 'block', margin: '0 auto' }} />
-                  : <div className="upload-placeholder">
-                      <div className="upload-icon"><FontAwesomeIcon icon={faCamera} style={{ fontSize: 40, color: 'var(--brown-light)' }} /></div>
-                      <p className="upload-text">Click to upload transfer screenshot</p>
-                      <p className="upload-hint">JPG, PNG — large photos are optimised automatically</p>
-                    </div>
-                }
-              </label>
+          {/* 50% deposit — required on every order, paid now by InstaPay or wallet */}
+          <div className="checkout-section">
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}><FontAwesomeIcon icon={faWallet} style={{ fontSize: 18, color: 'var(--brown)' }} /> Deposit Required (50%)</h3>
+            <div className="deposit-box">
+              <h4 style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 15 }} /> A 50% deposit is required to confirm your order</h4>
+              <p>Transfer the deposit now via InstaPay or wallet and upload the receipt:</p>
+              <div className="deposit-amount">{depositAmount} EGP</div>
+              <p>Order total: {discountedTotal} EGP · Remaining {remainingAmount} EGP due on delivery ({REMAINING_METHOD_LABELS[paymentMethod]})</p>
             </div>
-          )}
-
-          {/* Transfer receipt for InstaPay / Wallet */}
-          {needsTransferUpload && (
-            <div className="checkout-section">
-              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {paymentMethod === 'instapay'
-                  ? <><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 18, color: 'var(--brown)' }} /> InstaPay Transfer</>
-                  : <><FontAwesomeIcon icon={faWallet}     style={{ fontSize: 18, color: 'var(--brown)' }} /> Wallet Transfer</>}
-              </h3>
-              <div className="deposit-box" style={{ background: 'var(--cream)' }}>
-                <p style={{ marginBottom: 6 }}>Transfer the full amount to complete your order:</p>
-                <div className="deposit-amount">{discountedTotal} EGP</div>
+            {settings.transferNumber && (
+              <div className="transfer-box">
+                <span>Vodafone Cash / Wallet number:</span>
+                <strong>{settings.transferNumber}</strong>
               </div>
-              {paymentMethod === 'instapay' && settings.instapayAccount && (
-                <div className="transfer-box" style={{ marginTop: 12, background: 'var(--brown-light)' }}>
-                  <span>InstaPay account:</span><strong>{settings.instapayAccount}</strong>
-                </div>
-              )}
-              {paymentMethod === 'wallet' && settings.transferNumber && (
-                <div className="transfer-box" style={{ marginTop: 12 }}>
-                  <span>Vodafone Cash / Wallet number:</span><strong>{settings.transferNumber}</strong>
-                </div>
-              )}
-              <p style={{ fontSize: 13, color: 'var(--text-light)', margin: '20px 0 8px' }}>Upload transfer receipt:</p>
-              <label className="upload-area-v2">
-                <input type="file" accept="image/*" onChange={handleReceiptFile} style={{ display: 'none' }} />
-                {depositPreview
-                  ? <img src={depositPreview} alt="receipt" style={{ maxWidth: '100%', maxHeight: 200, borderRadius: 10, display: 'block', margin: '0 auto' }} />
-                  : <div className="upload-placeholder">
-                      <div className="upload-icon"><FontAwesomeIcon icon={faCamera} style={{ fontSize: 40, color: 'var(--brown-light)' }} /></div>
-                      <p className="upload-text">Click to upload transfer screenshot</p>
-                      <p className="upload-hint">JPG, PNG — large photos are optimised automatically</p>
-                    </div>
-                }
-              </label>
-            </div>
-          )}
+            )}
+            {settings.instapayAccount && (
+              <div className="transfer-box" style={{ marginTop: 8, background: 'var(--brown-light)' }}>
+                <span>Or via InstaPay:</span>
+                <strong>{settings.instapayAccount}</strong>
+              </div>
+            )}
+            <p style={{ fontSize: 13, color: 'var(--text-light)', margin: '20px 0 8px' }}>Upload deposit transfer receipt (required):</p>
+            <label className="upload-area-v2">
+              <input type="file" accept="image/*" onChange={handleReceiptFile} style={{ display: 'none' }} />
+              {depositPreview
+                ? <img src={depositPreview} alt="receipt" style={{ maxWidth: '100%', maxHeight: 200, borderRadius: 10, display: 'block', margin: '0 auto' }} />
+                : <div className="upload-placeholder">
+                    <div className="upload-icon"><FontAwesomeIcon icon={faCamera} style={{ fontSize: 40, color: 'var(--brown-light)' }} /></div>
+                    <p className="upload-text">Click to upload transfer screenshot</p>
+                    <p className="upload-hint">JPG, PNG — large photos are optimised automatically</p>
+                  </div>
+              }
+            </label>
+          </div>
         </div>
 
         {/* ── RIGHT: Order Summary ── */}
@@ -738,13 +684,16 @@ export default function Checkout() {
               </div>
             )}
 
-            {needsDeposit && (
-              <div className="summary-row" style={{ color: 'var(--brown)', fontWeight: 600 }}>
-                <span>Deposit (30%)</span><span>{depositAmount} EGP</span>
-              </div>
-            )}
-
             <div className="summary-row total"><span>Total</span><span>{discountedTotal} EGP</span></div>
+            <div className="summary-row" style={{ color: 'var(--brown)', fontWeight: 600 }}>
+              <span>Deposit (50%) — pay now</span><span>{depositAmount} EGP</span>
+            </div>
+            <div className="summary-row">
+              <span>Remaining due on delivery</span><span>{remainingAmount} EGP</span>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-light)', textAlign: 'right' }}>
+              Remaining paid by: {REMAINING_METHOD_LABELS[paymentMethod]}
+            </div>
 
             {appliedOffer && !appliedPromo && (offerDiscount > 0 || appliedOffer.type === 'free_delivery') && (
               <div style={{ padding: '10px 14px', background: '#E8F5E9', borderRadius: 'var(--radius-sm)', fontSize: 13, color: '#2E7D32', fontWeight: 600, marginTop: 8 }}>
@@ -759,9 +708,7 @@ export default function Checkout() {
             )}
 
             <div style={{ marginTop: 12, padding: '10px 14px', background: 'var(--cream)', borderRadius: 'var(--radius-sm)', fontSize: 13, color: 'var(--text-light)', display: 'flex', alignItems: 'center', gap: 6 }}>
-              {needsDeposit || needsTransferUpload
-                ? <><FontAwesomeIcon icon={faClock} style={{ fontSize: 13 }} /> Confirmed after {needsDeposit ? 'deposit' : 'transfer'} review</>
-                : <><FontAwesomeIcon icon={faMoneyBill} style={{ fontSize: 13 }} /> Pay cash on delivery</>}
+              <FontAwesomeIcon icon={faClock} style={{ fontSize: 13 }} /> Confirmed after we review your deposit receipt
             </div>
             <button className="btn btn-primary full-width mt-6" onClick={handleSubmit} disabled={loading} style={{ fontSize: 15, padding: '16px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
               {loading ? 'Placing order...' : <><FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 17 }} /> Place Order</>}

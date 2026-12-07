@@ -1,11 +1,18 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, updateDoc, doc } from 'firebase/firestore'
+import { collection, getDocs, updateDoc, doc, serverTimestamp } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faTriangleExclamation, faArrowsRotate, faEye, faXmark, faCircleCheck, faTruck, faCalendarDays, faBox, faCreditCard, faMoneyBill, faWallet } from '@fortawesome/free-solid-svg-icons'
+import { faTriangleExclamation, faArrowsRotate, faEye, faXmark, faCircleCheck, faTruck, faCalendarDays, faCreditCard, faMoneyBill, faWallet } from '@fortawesome/free-solid-svg-icons'
 import { ref, getDownloadURL } from 'firebase/storage'
 import { db, storage } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import toast from 'react-hot-toast'
+import {
+  formatOrderDate, hasDepositBreakdown, REMAINING_METHOD_LABELS,
+  cairoTodayStr, formatScheduleDate, formatDeliverySchedule,
+} from '../../utils/orderFormat.js'
+
+const scheduleInputStyle = { padding: '9px 10px', borderRadius: 8, border: '1.5px solid #AED581', fontSize: 14, fontFamily: 'Poppins,sans-serif', boxSizing: 'border-box', background: 'white', width: '100%' }
+const scheduleLabelStyle = { fontSize: 12, fontWeight: 600, color: '#33691E', display: 'block', marginBottom: 4 }
 
 const ALL_STATUSES = ['pending_payment', 'pending_approval', 'confirmed', 'preparing', 'delivered', 'cancelled']
 
@@ -36,8 +43,10 @@ export default function AdminOrders() {
   const [loading,          setLoading]          = useState(true)
   const [filter,           setFilter]           = useState('all')
   const [viewing,          setViewing]          = useState(null)
-  const [confirmingId,     setConfirmingId]     = useState(null)
-  const [deliveryEstimate, setDeliveryEstimate] = useState('')
+  const [schedDate,        setSchedDate]        = useState('')
+  const [schedFrom,        setSchedFrom]        = useState('')
+  const [schedTo,          setSchedTo]          = useState('')
+  const [schedSaving,      setSchedSaving]      = useState(false)
   const [proofUrl,         setProofUrl]         = useState(null)
   const [proofLoading,     setProofLoading]     = useState(false)
 
@@ -83,21 +92,53 @@ export default function AdminOrders() {
     } catch { toast.error('Failed to update status') }
   }
 
-  function handleStatusClick(orderId, status) {
-    if (status === 'confirmed') {
-      setConfirmingId(orderId)
-      setDeliveryEstimate('')
-    } else {
-      setConfirmingId(null)
-      updateStatus(orderId, status)
-    }
+  function handleStatusClick(order, status) {
+    // Confirming an order whose deposit receipt is awaiting review marks the deposit approved.
+    const extra = (status === 'confirmed' && order.requiresDeposit && order.depositStatus === 'submitted')
+      ? { depositStatus: 'approved' } : {}
+    updateStatus(order.id, status, extra)
   }
 
-  function confirmWithEstimate() {
-    if (!confirmingId) return
-    updateStatus(confirmingId, 'confirmed', { deliveryEstimate: deliveryEstimate.trim() || null })
-    setConfirmingId(null)
-    setDeliveryEstimate('')
+  // Open the details modal and prefill the delivery schedule form: the saved schedule if
+  // there is one, otherwise the customer's requested date (when it isn't already past).
+  function openOrder(o) {
+    setViewing(o)
+    const s = o.deliverySchedule
+    const requested = o.deliveryDate && o.deliveryDate >= cairoTodayStr() ? o.deliveryDate : ''
+    setSchedDate(s?.date || requested)
+    setSchedFrom(s?.from || '')
+    setSchedTo(s?.to || '')
+  }
+
+  async function saveSchedule() {
+    if (!viewing) return
+    if (!schedDate || !schedFrom || !schedTo) { toast.error('Pick a date, a "From" time and a "To" time'); return }
+    if (schedDate < cairoTodayStr())          { toast.error('Delivery date can’t be in the past'); return }
+    if (schedTo <= schedFrom)                 { toast.error('"To" time must be later than "From" time'); return }
+    setSchedSaving(true)
+    try {
+      const deliverySchedule = { date: schedDate, from: schedFrom, to: schedTo, updatedAt: serverTimestamp() }
+      await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule })
+      setViewing(prev => ({ ...prev, deliverySchedule: { ...deliverySchedule, updatedAt: new Date() } }))
+      toast.success('Delivery schedule saved')
+      load()
+    } catch (err) { console.error(err); toast.error('Failed to save delivery schedule') }
+    setSchedSaving(false)
+  }
+
+  async function clearSchedule() {
+    if (!viewing) return
+    setSchedSaving(true)
+    try {
+      if (viewing.deliverySchedule) {
+        await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule: null })
+        setViewing(prev => ({ ...prev, deliverySchedule: null }))
+        toast.success('Delivery schedule cleared')
+        load()
+      }
+      setSchedDate(''); setSchedFrom(''); setSchedTo('')
+    } catch (err) { console.error(err); toast.error('Failed to clear delivery schedule') }
+    setSchedSaving(false)
   }
 
   const filters  = ['all', ...ALL_STATUSES]
@@ -139,18 +180,19 @@ export default function AdminOrders() {
           <table className="admin-table admin-table--stack">
             <thead>
               <tr>
-                <th>Order ID</th><th>Customer</th><th>Phone</th><th>City</th>
+                <th>Order ID</th><th>Customer</th><th>Date</th><th>Phone</th><th>City</th>
                 <th>Payment</th><th>Total</th><th>Status</th><th>Action</th>
               </tr>
             </thead>
             <tbody>
               {filtered.length === 0 && (
-                <tr><td colSpan={8} style={{ textAlign: 'center', padding: 48, color: 'var(--text-light)' }}>No orders found</td></tr>
+                <tr><td colSpan={9} style={{ textAlign: 'center', padding: 48, color: 'var(--text-light)' }}>No orders found</td></tr>
               )}
               {filtered.map(o => (
                 <tr key={o.id} style={{ background: (o.status === 'pending_payment' || o.status === 'pending_approval') ? '#FFFDE7' : '' }}>
                   <td data-label="Order ID" style={{ fontFamily: 'monospace', fontWeight: 600 }}>#{o.id.slice(0, 8).toUpperCase()}</td>
                   <td data-label="Customer">{o.userInfo?.name || 'Guest'}</td>
+                  <td data-label="Date" style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatOrderDate(o.createdAt)}</td>
                   <td data-label="Phone">{o.userInfo?.phone || '—'}</td>
                   <td data-label="City" style={{ textTransform: 'capitalize' }}>{o.userInfo?.city || '—'}</td>
                   <td data-label="Payment">
@@ -161,7 +203,7 @@ export default function AdminOrders() {
                   <td data-label="Total" style={{ fontWeight: 700, color: 'var(--brown)' }}>{o.total} EGP</td>
                   <td data-label="Status"><span className={`status-badge status-${o.status}`}>{STATUS_LABELS[o.status] || o.status}</span></td>
                   <td className="stack-full">
-                    <button className="btn-icon" onClick={() => { setViewing(o); setConfirmingId(null) }} title="View" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                    <button className="btn-icon" onClick={() => openOrder(o)} title="View" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                       <FontAwesomeIcon icon={faEye} style={{ fontSize: 16 }} /> <span className="stack-only" style={{ fontSize: 13, fontWeight: 600 }}>View order</span>
                     </button>
                   </td>
@@ -178,6 +220,9 @@ export default function AdminOrders() {
           <div className="modal" style={{ maxWidth: 640 }}>
             <button className="modal-close" onClick={() => setViewing(null)}><FontAwesomeIcon icon={faXmark} style={{ fontSize: 18 }} /></button>
             <h3>Order #{viewing.id.slice(0, 8).toUpperCase()}</h3>
+            <p style={{ fontSize: 13, color: 'var(--text-light)', marginTop: -6, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 6 }}>
+              <FontAwesomeIcon icon={faCalendarDays} style={{ fontSize: 12 }} /> Placed: {formatOrderDate(viewing.createdAt)}
+            </p>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 24 }}>
               <div style={{ background: 'var(--cream)', borderRadius: 'var(--radius-sm)', padding: 16 }}>
@@ -256,10 +301,20 @@ export default function AdminOrders() {
             {(viewing.requiresDeposit || viewing.paymentProofPath || viewing.depositImageUrl) && (
               <div style={{ margin: '16px 0', padding: 16, background: 'var(--pink-light)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--pink-dark)' }}>
                 <p style={{ fontWeight: 700, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  {viewing.requiresDeposit
+                  {hasDepositBreakdown(viewing)
+                    ? <><FontAwesomeIcon icon={faWallet} style={{ fontSize: 15 }} /> Deposit (50%) — {viewing.depositStatus === 'approved' ? 'approved' : 'receipt under review'}</>
+                    : viewing.requiresDeposit
                     ? <><FontAwesomeIcon icon={faWallet} style={{ fontSize: 15 }} /> Deposit: {viewing.depositAmount} EGP</>
                     : <><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 15 }} /> Transfer Receipt ({PAYMENT_LABELS[viewing.paymentMethod] || viewing.paymentMethod})</>}
                 </p>
+                {hasDepositBreakdown(viewing) && (
+                  <div style={{ fontSize: 14, marginBottom: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontWeight: 700 }}><span>Total</span><span>{viewing.total} EGP</span></div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{viewing.depositAmount} EGP</span></div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}><span>Remaining due on delivery</span><span>{viewing.remainingAmount} EGP</span></div>
+                    <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 2 }}>Remaining paid by: {REMAINING_METHOD_LABELS[viewing.paymentMethod] || viewing.paymentMethod}</div>
+                  </div>
+                )}
                 {proofLoading ? (
                   <p style={{ fontSize: 13, color: 'var(--text-light)' }}>Loading receipt…</p>
                 ) : proofUrl ? (
@@ -286,7 +341,7 @@ export default function AdminOrders() {
             <p style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 600, letterSpacing: 1, margin: '20px 0 10px' }}>UPDATE STATUS</p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               {ALL_STATUSES.map(s => (
-                <button key={s} onClick={() => handleStatusClick(viewing.id, s)} style={{
+                <button key={s} onClick={() => handleStatusClick(viewing, s)} style={{
                   padding: '8px 14px', borderRadius: 50, fontSize: 12, fontWeight: 600, cursor: 'pointer',
                   border: '2px solid', background: viewing.status === s ? 'var(--brown)' : 'transparent',
                   color: viewing.status === s ? 'white' : 'var(--brown)', borderColor: 'var(--brown)',
@@ -297,27 +352,42 @@ export default function AdminOrders() {
               ))}
             </div>
 
-            {confirmingId === viewing.id && (
-              <div style={{ marginTop: 16, padding: '16px', background: '#F1F8E9', borderRadius: 'var(--radius-sm)', border: '1.5px solid #AED581' }}>
-                <p style={{ fontSize: 13, fontWeight: 600, color: '#33691E', marginBottom: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <FontAwesomeIcon icon={faBox} style={{ fontSize: 14 }} /> Add a delivery estimate for the customer (optional):
+            {/* Delivery schedule — shown to the customer in My Orders */}
+            <div style={{ marginTop: 20, padding: 16, background: '#F1F8E9', borderRadius: 'var(--radius-sm)', border: '1.5px solid #AED581' }}>
+              <p style={{ fontSize: 11, color: '#33691E', fontWeight: 600, letterSpacing: 1, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <FontAwesomeIcon icon={faTruck} style={{ fontSize: 13 }} /> DELIVERY SCHEDULE
+              </p>
+              <p style={{ fontSize: 13, color: '#1B5E20', fontWeight: 600, marginBottom: 6 }}>
+                {formatDeliverySchedule(viewing.deliverySchedule) || 'Not set yet — customer sees “Delivery time will be confirmed soon”'}
+              </p>
+              {viewing.deliveryDate && (
+                <p style={{ fontSize: 12, color: 'var(--brown)', fontWeight: 600, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <FontAwesomeIcon icon={faCalendarDays} style={{ fontSize: 12 }} /> Customer requested: {formatScheduleDate(viewing.deliveryDate)}
                 </p>
-                <input
-                  value={deliveryEstimate}
-                  onChange={e => setDeliveryEstimate(e.target.value)}
-                  placeholder="e.g. Will arrive within 3 days"
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1.5px solid #AED581', fontSize: 14, marginBottom: 12, fontFamily: 'Poppins,sans-serif', boxSizing: 'border-box', background: 'white' }}
-                />
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button onClick={confirmWithEstimate} style={{ flex: 1, padding: '10px', borderRadius: 8, border: 'none', background: 'var(--brown)', color: 'white', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                    <FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 15 }} /> Confirm Order
-                  </button>
-                  <button onClick={() => setConfirmingId(null)} style={{ padding: '10px 16px', borderRadius: 8, border: '1.5px solid var(--border)', background: 'white', color: 'var(--text-light)', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif' }}>
-                    Cancel
-                  </button>
+              )}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <div style={{ flex: '1 1 160px' }}>
+                  <label style={scheduleLabelStyle}>Date</label>
+                  <input type="date" min={cairoTodayStr()} value={schedDate} onChange={e => setSchedDate(e.target.value)} style={scheduleInputStyle} />
+                </div>
+                <div style={{ flex: '1 1 110px' }}>
+                  <label style={scheduleLabelStyle}>From</label>
+                  <input type="time" value={schedFrom} onChange={e => setSchedFrom(e.target.value)} style={scheduleInputStyle} />
+                </div>
+                <div style={{ flex: '1 1 110px' }}>
+                  <label style={scheduleLabelStyle}>To</label>
+                  <input type="time" value={schedTo} onChange={e => setSchedTo(e.target.value)} style={scheduleInputStyle} />
                 </div>
               </div>
-            )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={saveSchedule} disabled={schedSaving} style={{ flex: 1, padding: '10px', borderRadius: 8, border: 'none', background: 'var(--brown)', color: 'white', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, opacity: schedSaving ? 0.6 : 1 }}>
+                  <FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 15 }} /> {schedSaving ? 'Saving…' : 'Save'}
+                </button>
+                <button onClick={clearSchedule} disabled={schedSaving} style={{ padding: '10px 16px', borderRadius: 8, border: '1.5px solid var(--border)', background: 'white', color: 'var(--text-light)', fontWeight: 600, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif' }}>
+                  Clear
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

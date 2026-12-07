@@ -20,7 +20,7 @@ No test runner is configured.
 ### State & Data Flow
 
 - **AuthContext** (`src/context/AuthContext.jsx`) — wraps Firebase Auth; exposes `currentUser` (Firebase user object) and `userData` (Firestore `users/{uid}` document). The `isAdmin` flag in `userData` gates admin access.
-- **CartContext** (`src/context/CartContext.jsx`) — cart state lives in memory and is synced to `localStorage`. Calculates delivery fee (85 EGP) and 30% deposit when order total > 1000 EGP.
+- **CartContext** (`src/context/CartContext.jsx`) — cart state lives in memory and is synced to `localStorage`. Calculates delivery fee (85 EGP). Every order requires a 50% deposit (round(total / 2), see `src/utils/orderFormat.js`), enforced again by the `orders` create rule in `firestore.rules`.
 - **WishlistContext** (`src/context/WishlistContext.jsx`) — same localStorage-backed pattern as cart.
 
 ### Routing (`src/App.jsx`)

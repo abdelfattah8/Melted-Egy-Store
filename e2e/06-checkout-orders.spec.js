@@ -3,14 +3,43 @@ import {
   ensureLoggedIn, clearCartStorage, addBite,
   fillCheckoutContact, uploadProof, placeOrderAndCaptureId, recordOrder,
 } from './helpers.js'
-import { loadCatalog, orderProduct, depositProduct, freshPromo, effectivePrice } from './fixtures.js'
+import { loadCatalog, orderProduct, freshPromo, effectivePrice } from './fixtures.js'
 
 /**
  * CHECKOUT — places REAL orders in production Firestore (marked "E2E TEST").
  * Only unlimited-stock products are ordered, so no stock is decremented.
  * Promo steps self-skip when no active, unredeemed promo code exists.
+ *
+ * Every order requires a 50% deposit (round(total / 2)) with a receipt upload; the
+ * selected payment method is how the remaining 50% is paid on delivery.
  */
-test('promo code + all three payment paths', async ({ page }) => {
+
+const deposit = total => Math.round(total / 2)
+
+/** Checks the 50% deposit section + summary rows for the given total. */
+async function expectDepositBreakdown(page, total, remainingLabel) {
+  const dep = deposit(total)
+  await expect(page.getByText('Deposit Required (50%)')).toBeVisible()
+  await expect(page.locator('.deposit-amount')).toContainText(`${dep} EGP`)
+  await expect(page.locator('.summary-row.total')).toContainText(`${total} EGP`)
+  await expect(page.locator('.summary-row').filter({ hasText: 'Deposit (50%)' })).toContainText(`${dep} EGP`)
+  await expect(page.locator('.summary-row').filter({ hasText: 'Remaining due on delivery' })).toContainText(`${total - dep} EGP`)
+  await expect(page.getByText(`Remaining paid by: ${remainingLabel}`)).toBeVisible()
+  await expect(page.getByText(/30%|1,000 EGP/)).toHaveCount(0)
+}
+
+/** Checks the confirmation screen shows Total / Deposit / Remaining / method. */
+async function expectSuccessBreakdown(page, total, remainingLabel) {
+  const dep = deposit(total)
+  const card = page.locator('.success-card')
+  await expect(card).toContainText(new RegExp(`Total\\s*${total} EGP`))
+  await expect(card).toContainText(new RegExp(`Deposit \\(50%\\) paid\\s*${dep} EGP`))
+  await expect(card).toContainText(new RegExp(`Remaining due on delivery\\s*${total - dep} EGP`))
+  await expect(card).toContainText(`Remaining paid by: ${remainingLabel}`)
+  await expect(page.getByText('Delivery time will be confirmed soon')).toBeVisible()
+}
+
+test('promo code + 50% deposit with all three remaining-payment methods', async ({ page }) => {
   test.setTimeout(420_000)
   const catalog = await loadCatalog()
   const product = orderProduct(catalog)
@@ -24,8 +53,8 @@ test('promo code + all three payment paths', async ({ page }) => {
   await clearCartStorage(page)
   await expect(page.locator('.product-card').first()).toBeVisible({ timeout: 20_000 })
 
-  // ── ORDER A: cash on delivery (<1000), with promo when one exists ───────────
-  await test.step(`ORDER A: COD${promo ? ` with ${promo.code} promo` : ' (no active promo to test)'}`, async () => {
+  // ── ORDER A: cash remaining, with promo when one exists; receipt is mandatory ─
+  await test.step(`ORDER A: deposit + cash remaining${promo ? ` with ${promo.code} promo` : ' (no active promo to test)'}`, async () => {
     await addBite(page, product.name, 2)
     await page.goto('/checkout')
     await fillCheckoutContact(page, creds)
@@ -41,23 +70,30 @@ test('promo code + all three payment paths', async ({ page }) => {
       await expect(promoRow).toContainText(`−${discount} EGP`)
     }
     const total = Math.max(0, subtotal - discount) + 85
-    await expect(page.locator('.summary-row.total')).toContainText(`${total} EGP`)
 
-    // Cash is the default payment method; no deposit under 1000 EGP
+    // Cash is the default method for the remaining 50%; deposit is required regardless
     await expect(page.locator('.payment-option.selected')).toContainText('Cash on Delivery')
-    await expect(page.getByText('Deposit Required')).toHaveCount(0)
+    await expectDepositBreakdown(page, total, 'Cash on delivery')
 
-    const orderId = await placeOrderAndCaptureId(page, 'Order Confirmed!')
-    recordOrder({ id: orderId, label: `A — COD${promo ? ` + ${promo.code}` : ''}`, total: `${total} EGP`, expectedStatus: 'confirmed' })
+    // Cannot place the order without the deposit receipt
+    await page.getByRole('button', { name: 'Place Order' }).click()
+    await expect(page.getByText('Please upload your deposit transfer receipt')).toBeVisible()
+    await expect(page).toHaveURL(/\/checkout/)
+
+    await uploadProof(page)
+    const orderId = await placeOrderAndCaptureId(page, 'Order Received!')
+    await expectSuccessBreakdown(page, total, 'Cash on delivery')
+    recordOrder({ id: orderId, label: `A — deposit + cash${promo ? ` + ${promo.code}` : ''}`, total: `${total} EGP`, expectedStatus: 'pending_payment' })
   })
 
-  // ── ORDER B: promo reuse rejected (when promo exists), then InstaPay ────────
-  await test.step('ORDER B: promo second use rejected, completes via InstaPay + receipt', async () => {
+  // ── ORDER B: promo reuse rejected (when promo exists), then InstaPay remaining ─
+  await test.step('ORDER B: promo second use rejected, deposit + InstaPay remaining', async () => {
     await page.goto('/shop')
     await expect(page.locator('.product-card').first()).toBeVisible({ timeout: 20_000 })
     await addBite(page, product.name, 1)
     await page.goto('/checkout')
     await fillCheckoutContact(page, creds)
+    await uploadProof(page)
 
     if (promo) {
       // Client-side apply succeeds (only checks active)…
@@ -72,39 +108,27 @@ test('promo code + all three payment paths', async ({ page }) => {
     }
 
     await page.locator('.payment-option').filter({ hasText: 'InstaPay' }).click()
-    await expect(page.getByText('InstaPay Transfer')).toBeVisible()
-    await uploadProof(page)
     const total = price + 85
-    await expect(page.locator('.summary-row.total')).toContainText(`${total} EGP`)
+    await expectDepositBreakdown(page, total, 'InstaPay on delivery')
     const orderId = await placeOrderAndCaptureId(page, 'Order Received!')
-    recordOrder({ id: orderId, label: 'B — InstaPay + proof', total: `${total} EGP`, expectedStatus: 'pending_payment' })
+    await expectSuccessBreakdown(page, total, 'InstaPay on delivery')
+    recordOrder({ id: orderId, label: 'B — deposit + InstaPay remaining', total: `${total} EGP`, expectedStatus: 'pending_payment' })
   })
 
-  // ── ORDER C: over 1000 EGP → 30% deposit + proof ───────────────────────────
-  await test.step('ORDER C: >1000 EGP cash order requires deposit + proof', async () => {
-    const dep = depositProduct(catalog)
-    const qty = dep ? Math.floor(1000 / effectivePrice(dep)) + 1 : Infinity
-    if (!dep || qty > 25) {
-      test.info().annotations.push({ type: 'skipped-step', description: 'ORDER C skipped — no unlimited-stock product priced high enough to reach 1000 EGP in a few clicks' })
-      return
-    }
-    const depPrice  = effectivePrice(dep)
-    const subtotal  = depPrice * qty
-
+  // ── ORDER C: wallet remaining ───────────────────────────────────────────────
+  await test.step('ORDER C: deposit + wallet remaining', async () => {
     await page.goto('/shop')
     await expect(page.locator('.product-card').first()).toBeVisible({ timeout: 20_000 })
-    await addBite(page, dep.name, qty)
+    await addBite(page, product.name, 3)
     await page.goto('/checkout')
     await fillCheckoutContact(page, creds)
 
-    // Cash + >1000 → deposit section with 30% of subtotal
-    await expect(page.getByText('Deposit Required')).toBeVisible()
-    await expect(page.getByText('Orders over 1,000 EGP require a 30% deposit first')).toBeVisible()
-    await expect(page.locator('.deposit-amount')).toContainText(`${Math.ceil(subtotal * 0.3)} EGP`)
+    await page.locator('.payment-option').filter({ hasText: 'Wallet' }).click()
+    const total = price * 3 + 85
+    await expectDepositBreakdown(page, total, 'Wallet transfer on delivery')
     await uploadProof(page)
-    const total = subtotal + 85
-    await expect(page.locator('.summary-row.total')).toContainText(`${total} EGP`)
     const orderId = await placeOrderAndCaptureId(page, 'Order Received!')
-    recordOrder({ id: orderId, label: 'C — COD deposit + proof', total: `${total} EGP`, expectedStatus: 'pending_payment' })
+    await expectSuccessBreakdown(page, total, 'Wallet transfer on delivery')
+    recordOrder({ id: orderId, label: 'C — deposit + wallet remaining', total: `${total} EGP`, expectedStatus: 'pending_payment' })
   })
 })

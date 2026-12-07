@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useNavigate } from 'react-router-dom'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+import { hasDepositBreakdown, REMAINING_METHOD_LABELS, formatDeliverySchedule, SCHEDULE_PENDING_TEXT } from '../utils/orderFormat.js'
 
 const STATUS_LABELS = {
   pending_payment:  'Awaiting Confirmation',
@@ -140,6 +141,19 @@ export default function MyOrders() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: 'var(--brown-dark)', fontSize: 17 }}>
                   <span>Total</span><span>{order.total} EGP</span>
                 </div>
+                {hasDepositBreakdown(order) && (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--brown)', fontWeight: 600, marginTop: 6 }}>
+                      <span>Deposit (50%) paid</span><span>{order.depositAmount} EGP</span>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text)', marginTop: 2 }}>
+                      <span>Remaining due on delivery</span><span>{order.remainingAmount} EGP</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 2 }}>
+                      Remaining paid by: {REMAINING_METHOD_LABELS[order.paymentMethod] || order.paymentMethod}
+                    </div>
+                  </>
+                )}
               </div>
 
               {order.requiresDeposit && (
@@ -159,9 +173,18 @@ export default function MyOrders() {
                 </div>
               )}
 
-              {order.deliveryEstimate && (
+              {/* Admin-set delivery schedule; older orders keep their free-text estimate */}
+              {formatDeliverySchedule(order.deliverySchedule) ? (
+                <div style={{ marginTop: 10, padding: '10px 14px', background: '#E8F5E9', borderRadius: 8, fontSize: 13, color: '#2E7D32', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> {formatDeliverySchedule(order.deliverySchedule)}
+                </div>
+              ) : order.deliveryEstimate ? (
                 <div style={{ marginTop: 10, padding: '10px 14px', background: '#E8F5E9', borderRadius: 8, fontSize: 13, color: '#2E7D32', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> {order.deliveryEstimate}
+                </div>
+              ) : (order.status !== 'delivered' && order.status !== 'cancelled') && (
+                <div style={{ marginTop: 10, padding: '10px 14px', background: 'var(--cream)', borderRadius: 8, fontSize: 13, color: 'var(--text-light)', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> {SCHEDULE_PENDING_TEXT}
                 </div>
               )}
 
