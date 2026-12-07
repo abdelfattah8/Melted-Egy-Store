@@ -9,7 +9,7 @@ import { db, storage } from '../firebase/config.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useCart, cartLineKey, itemUnitPrice } from '../context/CartContext.jsx'
 import SEO from '../components/SEO.jsx'
-import { calcDeposit, REMAINING_METHOD_LABELS } from '../utils/orderFormat.js'
+import { calcDeposit, REMAINING_METHOD_LABELS, DELIVERY_FEE_NOTE } from '../utils/orderFormat.js'
 import { normalizeEgyptPhone, isValidEgyptPhone, PHONE_ERROR } from '../utils/phone.js'
 import { getSettings } from '../utils/firestoreCache.js'
 
@@ -116,7 +116,7 @@ function uploadErrorMessage(err) {
 
 export default function Checkout() {
   const { currentUser, userData } = useAuth()
-  const { cartItems, subtotal, deliveryFee, clearCart, updateQuantity, removeFromCart, appliedOffer, removeOffer, offerDiscount, offerDeliveryFee, appliedPromo, applyPromo, removePromo, promoDiscount } = useCart()
+  const { cartItems, subtotal, clearCart, updateQuantity, removeFromCart, appliedOffer, removeOffer, offerDiscount, appliedPromo, applyPromo, removePromo, promoDiscount } = useCart()
   const navigate = useNavigate()
 
   const [city,           setCity]           = useState(userData?.city || 'cairo')
@@ -141,11 +141,13 @@ export default function Checkout() {
   })
 
   // Promo and offer are mutually exclusive — applying one removes the other.
-  const effectiveDiscount    = appliedPromo ? promoDiscount : offerDiscount
-  const effectiveDeliveryFee = appliedPromo ? deliveryFee  : offerDeliveryFee
-  const discountedTotal      = Math.max(0, subtotal - effectiveDiscount) + effectiveDeliveryFee
-  // Every order needs a 50% deposit (display only — re-derived from the verified total on submit)
-  const { deposit: depositAmount, remaining: remainingAmount } = calcDeposit(discountedTotal)
+  const effectiveDiscount = appliedPromo ? promoDiscount : offerDiscount
+  // Delivery is NOT charged at checkout — the admin sets the fee per order (Uber price).
+  const productsTotal     = Math.max(0, subtotal - effectiveDiscount)
+  const freeDelivery      = !appliedPromo && appliedOffer?.type === 'free_delivery'
+  // Every order needs a 50% deposit of the products total (display only — re-derived
+  // from the verified total on submit)
+  const { deposit: depositAmount, remaining: remainingAmount } = calcDeposit(productsTotal)
 
   useEffect(() => {
     if (userData) {
@@ -339,7 +341,7 @@ export default function Checkout() {
         // Recompute offer discount from verified cart — never trust any stored amount.
         // isValid also enforces the one-box-per-BOGO rule; an invalid offer gets no
         // discount and is not recorded on the order.
-        const { discountAmount: verifiedOfferDiscount, finalDeliveryFee: verifiedDelivery, isValid: offerStillValid } = computeOfferResult(appliedOffer, verifiedItems, deliveryFee)
+        const { discountAmount: verifiedOfferDiscount, isValid: offerStillValid } = computeOfferResult(appliedOffer, verifiedItems, 0)
 
         // Re-validate promo code inside the transaction and mark it used atomically
         let verifiedPromoDiscount = 0
@@ -359,10 +361,13 @@ export default function Checkout() {
 
         // Promo and offer are mutually exclusive — whichever is set wins
         const verifiedEffectiveDiscount = appliedPromo ? verifiedPromoDiscount : (offerStillValid ? verifiedOfferDiscount : 0)
-        const verifiedEffectiveDelivery = appliedPromo ? deliveryFee           : (offerStillValid ? verifiedDelivery : deliveryFee)
-        const verifiedTotal   = Math.max(0, verifiedSubtotal - verifiedEffectiveDiscount) + verifiedEffectiveDelivery
-        // 50% deposit on EVERY order, recomputed from the verified total — never from the
-        // client-displayed amount. Firestore rules re-check this split on create.
+        // Delivery is never priced here: the order is saved with deliveryFee null
+        // ('pending', the admin sets it from the Uber price) or 0 ('free') when a valid
+        // free-delivery offer is applied. Nothing delivery-related is read from the page.
+        const isFreeDelivery  = !appliedPromo && offerStillValid && appliedOffer?.type === 'free_delivery'
+        const verifiedTotal   = Math.max(0, verifiedSubtotal - verifiedEffectiveDiscount)   // products only
+        // 50% deposit on EVERY order, recomputed from the verified products total — never
+        // from the client-displayed amount. Firestore rules re-check this split on create.
         const { deposit: verifiedDeposit, remaining: verifiedRemaining } = calcDeposit(verifiedTotal)
 
         const orderData = {
@@ -373,7 +378,8 @@ export default function Checkout() {
           items: verifiedItems.map(i => i.extras?.length
             ? { ...i, basePrice: i.price, price: i.price + lineExtrasSum(i) }
             : i),
-          subtotal: verifiedSubtotal, deliveryFee: verifiedEffectiveDelivery, total: verifiedTotal,
+          subtotal: verifiedSubtotal, total: verifiedTotal,
+          deliveryFee: isFreeDelivery ? 0 : null, deliveryFeeStatus: isFreeDelivery ? 'free' : 'pending',
           appliedOffer: (appliedOffer && !appliedPromo && offerStillValid)
             ? {
                 id: appliedOffer.id, title: appliedOffer.title, type: appliedOffer.type, discountAmount: verifiedOfferDiscount,
@@ -393,7 +399,8 @@ export default function Checkout() {
         // Verified totals + discount details for the confirmation screen (display only)
         placed = {
           total: verifiedTotal, depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining,
-          subtotal: orderData.subtotal, deliveryFee: orderData.deliveryFee, discountAmount: orderData.discountAmount,
+          subtotal: orderData.subtotal, deliveryFee: orderData.deliveryFee, deliveryFeeStatus: orderData.deliveryFeeStatus,
+          discountAmount: orderData.discountAmount,
           appliedPromo: orderData.appliedPromo, appliedOffer: orderData.appliedOffer,
         }
 
@@ -493,7 +500,7 @@ export default function Checkout() {
           <div className="checkout-section">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}><FontAwesomeIcon icon={faTruck} style={{ fontSize: 18, color: 'var(--brown)' }} /> Delivery</h3>
             <p style={{ fontSize: 14, color: 'var(--text-light)', marginBottom: 16 }}>
-              Delivery available in Cairo and Giza only — <strong style={{ color: 'var(--brown)' }}>85 EGP</strong>
+              Delivery available in Cairo and Giza only.
             </p>
             <div className="city-options">
               <div className={`city-option ${city === 'cairo' ? 'selected' : ''}`} onClick={() => setCity('cairo')}>
@@ -657,7 +664,7 @@ export default function Checkout() {
               <h4 style={{ display: 'flex', alignItems: 'center', gap: 6 }}><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 15 }} /> A 50% deposit is required to confirm your order</h4>
               <p>Transfer the deposit now via InstaPay or wallet and upload the receipt:</p>
               <div className="deposit-amount">{depositAmount} EGP</div>
-              <p>Order total: {discountedTotal} EGP · Remaining {remainingAmount} EGP due on delivery ({REMAINING_METHOD_LABELS[paymentMethod]})</p>
+              <p>Products total: {productsTotal} EGP · Remaining {remainingAmount} EGP{freeDelivery ? '' : ' + delivery fee'} due on delivery ({REMAINING_METHOD_LABELS[paymentMethod]})</p>
             </div>
             {settings.transferNumber && (
               <div className="transfer-box">
@@ -743,21 +750,22 @@ export default function Checkout() {
                 <span>−{offerDiscount} EGP</span>
               </div>
             )}
-            <div className="summary-row">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> Delivery</span>
-              <span>
-                {appliedOffer?.type === 'free_delivery'
-                  ? <span style={{ color: '#2E7D32', fontWeight: 600 }}>FREE</span>
-                  : `${offerDeliveryFee} EGP`}
-              </span>
-            </div>
-
-            <div className="summary-row total"><span>Total</span><span>{discountedTotal} EGP</span></div>
+            <div className="summary-row total"><span>Total (products)</span><span>{productsTotal} EGP</span></div>
+            {freeDelivery ? (
+              <div className="summary-row">
+                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> Delivery</span>
+                <span style={{ color: '#2E7D32', fontWeight: 600 }}>Free (offer)</span>
+              </div>
+            ) : (
+              <div className="delivery-fee-note" style={{ fontSize: 12, color: 'var(--text-light)', margin: '2px 0 8px', display: 'flex', alignItems: 'flex-start', gap: 6, lineHeight: 1.5 }}>
+                <FontAwesomeIcon icon={faTruck} style={{ fontSize: 12, marginTop: 3 }} /> {DELIVERY_FEE_NOTE}
+              </div>
+            )}
             <div className="summary-row" style={{ color: 'var(--brown)', fontWeight: 600 }}>
               <span>Deposit (50%) — pay now</span><span>{depositAmount} EGP</span>
             </div>
             <div className="summary-row">
-              <span>Remaining due on delivery</span><span>{remainingAmount} EGP</span>
+              <span>Remaining on delivery</span><span>{remainingAmount} EGP{freeDelivery ? '' : ' + delivery fee'}</span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-light)', textAlign: 'right' }}>
               Remaining paid by: {REMAINING_METHOD_LABELS[paymentMethod]}
@@ -765,7 +773,7 @@ export default function Checkout() {
 
             {appliedOffer && !appliedPromo && (offerDiscount > 0 || appliedOffer.type === 'free_delivery') && (
               <div style={{ padding: '10px 14px', background: '#E8F5E9', borderRadius: 'var(--radius-sm)', fontSize: 13, color: '#2E7D32', fontWeight: 600, marginTop: 8 }}>
-                You saved {appliedOffer.type === 'free_delivery' ? `${deliveryFee} EGP on delivery` : `${offerDiscount} EGP`}!
+                {appliedOffer.type === 'free_delivery' ? 'Your delivery is free!' : `You saved ${offerDiscount} EGP!`}
               </div>
             )}
             {appliedPromo && promoDiscount > 0 && (

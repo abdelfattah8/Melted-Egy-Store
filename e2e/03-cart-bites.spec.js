@@ -30,7 +30,8 @@ test('add products, update quantity, remove item', async ({ page }) => {
     await expect(lineB.locator('.qty-value-mini')).toHaveText('1')
     const subtotal = priceA * 2 + priceB
     await expect(page.locator('.summary-row').filter({ hasText: 'Subtotal' })).toContainText(`${subtotal} EGP`)
-    await expect(page.locator('.summary-row.total')).toContainText(`${subtotal + 85} EGP`)
+    // Delivery is not charged at checkout: total = products only
+    await expect(page.locator('.summary-row.total')).toContainText(`${subtotal} EGP`)
   })
 
   await test.step(`increase ${A.name} quantity to 3`, async () => {

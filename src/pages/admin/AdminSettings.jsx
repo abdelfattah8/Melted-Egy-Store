@@ -2,13 +2,13 @@ import { useEffect, useState } from 'react'
 import { doc, getDoc, setDoc } from 'firebase/firestore'
 import { invalidateCache } from '../../utils/firestoreCache.js'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faClipboardList, faMoneyBill, faCreditCard, faComment } from '@fortawesome/free-solid-svg-icons'
+import { faClipboardList, faMoneyBill, faCreditCard, faComment, faTruck } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import toast from 'react-hot-toast'
 
 export default function AdminSettings() {
-  const [form, setForm] = useState({ transferNumber: '', instapayAccount: '', whatsappNumber: '', deliveryFee: 85, deliveryNote: '' })
+  const [form, setForm] = useState({ transferNumber: '', instapayAccount: '', whatsappNumber: '', deliveryNote: '' })
   const [loading, setLoading] = useState(true)
   const [saving,  setSaving]  = useState(false)
   const set = k => e => setForm({ ...form, [k]: e.target.value })
@@ -29,7 +29,10 @@ export default function AdminSettings() {
     if (!form.whatsappNumber) { toast.error('WhatsApp number is required for order contact'); return }
     setSaving(true)
     try {
-      await setDoc(doc(db, 'settings', 'main'), { ...form, deliveryFee: Number(form.deliveryFee) }, { merge: true })
+      // Delivery fee is no longer a setting — the admin sets it per order (Uber price).
+      // An old stored deliveryFee value is left untouched and unused.
+      const { deliveryFee: _unused, ...data } = form   // eslint-disable-line no-unused-vars
+      await setDoc(doc(db, 'settings', 'main'), data, { merge: true })
       invalidateCache('settings')
       toast.success('Settings saved!')
     } catch { toast.error('Failed to save') }
@@ -62,10 +65,6 @@ export default function AdminSettings() {
             <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 5 }}>Shown at checkout for the 50% deposit transfer</p>
           </div>
           <div className="form-group">
-            <label className="form-label">Delivery Fee (EGP)</label>
-            <input type="number" min={0} value={form.deliveryFee} onChange={set('deliveryFee')} />
-          </div>
-          <div className="form-group">
             <label className="form-label">Delivery Note (optional)</label>
             <textarea placeholder="Notes about delivery..." value={form.deliveryNote} onChange={set('deliveryNote')} rows={2} style={{ resize: 'vertical' }} />
           </div>
@@ -82,9 +81,11 @@ export default function AdminSettings() {
         <div className="alert alert-info">
           <div style={{ lineHeight: 2 }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faMoneyBill} style={{ fontSize: 14 }} /></span>
-            <strong>Every order</strong> → 50% deposit paid now via InstaPay / wallet, with receipt upload<br />
+            <strong>Every order</strong> → 50% deposit of the products total (after discounts) paid now via InstaPay / wallet, with receipt upload<br />
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /></span>
+            <strong>Delivery fee</strong> → not charged at checkout. Set it per order (Uber price) with the delivery schedule in Orders, then send it to the customer on WhatsApp. Free-delivery offers are free automatically<br />
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 14 }} /></span>
-            <strong>Remaining 50%</strong> → paid on delivery by cash, InstaPay or wallet (customer's choice)<br />
+            <strong>Due on delivery</strong> → remaining products amount + delivery fee, paid by cash, InstaPay or wallet (customer's choice)<br />
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginRight: 4 }}><FontAwesomeIcon icon={faComment} style={{ fontSize: 14 }} /></span>
             <strong>Order changes</strong> → customer contacts you via WhatsApp
           </div>

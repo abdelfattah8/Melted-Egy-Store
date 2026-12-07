@@ -10,7 +10,7 @@ import { useNavigate } from 'react-router-dom'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
 import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
-import { hasDepositBreakdown, REMAINING_METHOD_LABELS, formatDeliverySchedule, SCHEDULE_PENDING_TEXT } from '../utils/orderFormat.js'
+import { hasDepositBreakdown, REMAINING_METHOD_LABELS, formatDeliverySchedule, SCHEDULE_PENDING_TEXT, DELIVERY_FEE_PENDING_TEXT, hasDeferredDelivery, deliveryMoney } from '../utils/orderFormat.js'
 
 const STATUS_LABELS = {
   pending_payment:  'Awaiting Confirmation',
@@ -136,22 +136,28 @@ export default function MyOrders() {
 
               <div style={{ marginTop: 12 }}>
                 <OrderDiscountLines order={order} rowStyle={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text-light)', marginBottom: 4 }} />
-                {order.deliveryFee > 0 && (
+                {!hasDeferredDelivery(order) && order.deliveryFee > 0 && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text-light)', marginBottom: 4 }}>
                     <span>Delivery</span><span>{order.deliveryFee} EGP</span>
                   </div>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: 'var(--brown-dark)', fontSize: 17 }}>
-                  <span>Total</span><span>{order.total} EGP</span>
+                  <span>{hasDeferredDelivery(order) ? 'Total (products)' : 'Total'}</span><span>{order.total} EGP</span>
                 </div>
                 {hasDepositBreakdown(order) && (
                   <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--brown)', fontWeight: 600, marginTop: 6 }}>
                       <span>Deposit (50%) paid</span><span>{order.depositAmount} EGP</span>
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text)', marginTop: 2 }}>
-                      <span>Remaining due on delivery</span><span>{order.remainingAmount} EGP</span>
-                    </div>
+                    {hasDeferredDelivery(order) ? (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text)', marginTop: 2 }}>
+                        <span>Remaining on delivery</span><span>{order.remainingAmount} EGP{order.deliveryFeeStatus === 'free' ? '' : ' + delivery fee'}</span>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text)', marginTop: 2 }}>
+                        <span>Remaining due on delivery</span><span>{order.remainingAmount} EGP</span>
+                      </div>
+                    )}
                     <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 2 }}>
                       Remaining paid by: {REMAINING_METHOD_LABELS[order.paymentMethod] || order.paymentMethod}
                     </div>
@@ -190,6 +196,24 @@ export default function MyOrders() {
                   <FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> {SCHEDULE_PENDING_TEXT}
                 </div>
               )}
+
+              {/* New orders: delivery fee is set by us with the delivery time (Uber price) */}
+              {hasDeferredDelivery(order) && (() => {
+                const m = deliveryMoney(order)
+                if (!m.known) {
+                  return (order.status !== 'delivered' && order.status !== 'cancelled') && (
+                    <div style={{ marginTop: 6, padding: '8px 14px', background: 'var(--cream)', borderRadius: 8, fontSize: 13, color: 'var(--text-light)', fontWeight: 600 }}>
+                      {DELIVERY_FEE_PENDING_TEXT}
+                    </div>
+                  )
+                }
+                return (
+                  <div style={{ marginTop: 6, padding: '8px 14px', background: '#E8F5E9', borderRadius: 8, fontSize: 13, color: '#2E7D32', fontWeight: 600, display: 'flex', flexWrap: 'wrap', columnGap: 16, rowGap: 2 }}>
+                    <span>Delivery fee: {m.isFree ? 'Free (offer)' : `${m.fee} EGP`}</span>
+                    <span>Due on delivery: {m.due} EGP</span>
+                  </div>
+                )
+              })()}
 
               <div style={{ marginTop: 10, fontSize: 13, color: 'var(--text-light)', display: 'flex', alignItems: 'center', gap: 5 }}>
                 <FontAwesomeIcon icon={faLocationDot} style={{ fontSize: 13 }} /> {order.userInfo?.city === 'cairo' ? 'Cairo' : 'Giza'} — {order.userInfo?.address}

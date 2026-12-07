@@ -56,8 +56,8 @@ test('BOGO offer: products only, cheapest free at checkout', async ({ page }) =>
     // Discount = cheapest unit (both units are the same product here)
     const discountRow = page.locator('.summary-row').filter({ hasText: offer.title })
     await expect(discountRow).toContainText(`−${price} EGP`)
-    // 2×price − price + 85 delivery
-    await expect(page.locator('.summary-row.total')).toContainText(`${price + 85} EGP`)
+    // 2×price − price (delivery is set later by the admin, not charged here)
+    await expect(page.locator('.summary-row.total')).toContainText(`${price} EGP`)
   })
 })
 
@@ -129,7 +129,7 @@ test('Buy Box Get Item Free: box → flavors → free item', async ({ page }) =>
     await expect(offerSection.getByText('FREE', { exact: true })).toBeVisible()
     const discountRow = page.locator('.summary-row').filter({ hasText: offer.title })
     await expect(discountRow).toContainText(`−${giftPrice} EGP`)
-    // box + gift − gift + delivery
-    await expect(page.locator('.summary-row.total')).toContainText(`${effectivePrice(box) + 85} EGP`)
+    // box + gift − gift (delivery is set later by the admin, not charged here)
+    await expect(page.locator('.summary-row.total')).toContainText(`${effectivePrice(box)} EGP`)
   })
 })

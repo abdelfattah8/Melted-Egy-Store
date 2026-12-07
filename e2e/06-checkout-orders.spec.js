@@ -10,8 +10,9 @@ import { loadCatalog, orderProduct, freshPromo, effectivePrice } from './fixture
  * Only unlimited-stock products are ordered, so no stock is decremented.
  * Promo steps self-skip when no active, unredeemed promo code exists.
  *
- * Every order requires a 50% deposit (round(total / 2)) with a receipt upload; the
- * selected payment method is how the remaining 50% is paid on delivery.
+ * Every order requires a 50% deposit (round(products total / 2)) with a receipt upload;
+ * the selected payment method is how the remaining 50% is paid on delivery. Delivery is
+ * NOT charged at checkout — the admin sets the fee later — so totals here are products only.
  */
 
 const deposit = total => Math.round(total / 2)
@@ -26,7 +27,9 @@ async function expectDepositBreakdown(page, total, remainingLabel) {
   await expect(page.locator('.deposit-amount')).toContainText(`${dep} EGP`)
   await expect(page.locator('.summary-row.total')).toContainText(`${total} EGP`)
   await expect(page.locator('.summary-row').filter({ hasText: 'Deposit (50%)' })).toContainText(`${dep} EGP`)
-  await expect(page.locator('.summary-row').filter({ hasText: 'Remaining due on delivery' })).toContainText(`${total - dep} EGP`)
+  await expect(page.locator('.summary-row').filter({ hasText: 'Remaining on delivery' })).toContainText(`${total - dep} EGP + delivery fee`)
+  await expect(page.locator('.summary-row.total')).toContainText('Total (products)')
+  await expect(page.getByText('+ Delivery fee: set when your order is confirmed, based on the Uber price to your address.')).toBeVisible()
   await expect(page.getByText(`Remaining paid by: ${remainingLabel}`)).toBeVisible()
   await expect(page.getByText(/30%|1,000 EGP/)).toHaveCount(0)
 }
@@ -35,9 +38,10 @@ async function expectDepositBreakdown(page, total, remainingLabel) {
 async function expectSuccessBreakdown(page, total, remainingLabel) {
   const dep = deposit(total)
   const card = page.locator('.success-card')
-  await expect(card).toContainText(new RegExp(`Total\\s*${total} EGP`))
+  await expect(card).toContainText(new RegExp(`Total \\(products\\)\\s*${total} EGP`))
   await expect(card).toContainText(new RegExp(`Deposit \\(50%\\) paid\\s*${dep} EGP`))
-  await expect(card).toContainText(new RegExp(`Remaining due on delivery\\s*${total - dep} EGP`))
+  await expect(card).toContainText(new RegExp(`Remaining on delivery\\s*${total - dep} EGP \\+ delivery fee`))
+  await expect(card).toContainText('Delivery fee: will be confirmed with your delivery time')
   await expect(card).toContainText(`Remaining paid by: ${remainingLabel}`)
   await expect(page.getByText('Delivery time will be confirmed soon')).toBeVisible()
 }
@@ -72,7 +76,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
       const promoRow = page.locator('.summary-row').filter({ hasText: `Promo code “${promo.code}”` })
       await expect(promoRow).toContainText(`−${discount} EGP`)
     }
-    const total = Math.max(0, subtotal - discount) + 85
+    const total = Math.max(0, subtotal - discount)
 
     // Cash is the default method for the remaining 50%; deposit is required regardless
     await expect(page.locator('.payment-option.selected')).toContainText('Cash on Delivery')
@@ -112,7 +116,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
     }
 
     await page.locator('.payment-option').filter({ hasText: 'InstaPay' }).click()
-    const total = price + 85
+    const total = price
     await expectDepositBreakdown(page, total, 'InstaPay on delivery')
     const orderId = await placeOrderAndCaptureId(page, 'Order Received!')
     await expectSuccessBreakdown(page, total, 'InstaPay on delivery')
@@ -129,7 +133,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
     await fillCheckoutContact(page, creds)
 
     await page.locator('.payment-option').filter({ hasText: 'Wallet' }).click()
-    const total = price * 3 + 85
+    const total = price * 3
     await expectDepositBreakdown(page, total, 'Wallet transfer on delivery')
     await uploadProof(page)
     const orderId = await placeOrderAndCaptureId(page, 'Order Received!')

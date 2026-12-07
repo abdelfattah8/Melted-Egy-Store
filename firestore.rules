@@ -152,15 +152,29 @@ service cloud.firestore {
         && u.city in ['cairo', 'giza'];
     }
 
-    // Applied offer: a real, active offer; its discount equals the order's discount.
+    // Applied offer: a real, active offer of the SAME type; its discount equals the
+    // order's discount. (The type check stops a customer labelling any offer as
+    // 'free_delivery' to skip the delivery fee.)
     function validOffer(offer, discountAmount) {
       return offer == null || (
         offer.size() <= 5          // id, title, type, discountAmount, giftItem
         && strRange(offer.id, 1, 64)
         && strMax(offer.title, 120)
         && offer.discountAmount == discountAmount
-        && get(/databases/$(database)/documents/offers/$(offer.id)).data.get('active', false) == true
+        && offerMatches(offer, get(/databases/$(database)/documents/offers/$(offer.id)).data)
       );
+    }
+    function offerMatches(offer, real) {
+      return real.get('active', false) == true && offer.type == real.get('type', '');
+    }
+
+    // Delivery is NOT charged at checkout: the admin sets the fee later from the Uber
+    // price (admin-only update). A new order has deliveryFee null + 'pending', or 0 +
+    // 'free' only when a (verified, see validOffer) free-delivery offer is applied.
+    function validDelivery(o) {
+      return (o.deliveryFeeStatus == 'pending' && o.deliveryFee == null)
+        || (o.deliveryFeeStatus == 'free' && o.deliveryFee == 0
+            && o.appliedOffer != null && o.appliedOffer.type == 'free_delivery');
     }
 
     // Applied promo: the SAME transaction must redeem it (promoCodes/{id}.lastOrderId ==
@@ -175,13 +189,13 @@ service cloud.firestore {
       );
     }
 
-    // Money: internally consistent totals + the 50% deposit split.
+    // Money: internally consistent totals + the 50% deposit split. total = PRODUCTS total
+    // after discounts (no delivery); the deposit is 50% of it.
     function validMoney(o) {
       return o.subtotal is number && o.subtotal >= 0 && o.subtotal <= 1000000
         && o.discountAmount is number && o.discountAmount >= 0 && o.discountAmount <= o.subtotal
-        && o.deliveryFee is number && o.deliveryFee >= 0 && o.deliveryFee <= 500
         && o.total is number && o.total >= 0
-        && float(o.total) == float(o.subtotal) - float(o.discountAmount) + float(o.deliveryFee)
+        && float(o.total) == float(o.subtotal) - float(o.discountAmount)
         && o.requiresDeposit == true
         && o.depositAmount is int
         && o.depositAmount == math.round(float(o.total) / 2.0)
@@ -197,16 +211,16 @@ service cloud.firestore {
             && getAfter(userPath(request.auth.uid)).data.get('lastOrderAt', null) == request.time);
     }
 
-    // Field whitelist — exactly these 21 fields:
-    //   userId, isGuest, userInfo, items, subtotal, deliveryFee, total, appliedOffer,
-    //   appliedPromo, discountAmount, paymentMethod, requiresDeposit, depositAmount,
-    //   remainingAmount, depositStatus, paymentProofPath, orderNote, deliveryDate,
-    //   status, createdAt, stockClaims.
+    // Field whitelist — exactly these 22 fields:
+    //   userId, isGuest, userInfo, items, subtotal, deliveryFee, deliveryFeeStatus, total,
+    //   appliedOffer, appliedPromo, discountAmount, paymentMethod, requiresDeposit,
+    //   depositAmount, remainingAmount, depositStatus, paymentProofPath, orderNote,
+    //   deliveryDate, status, createdAt, stockClaims.
     // Every one of them is read below (reading a missing field fails the rule), so
-    // "size == 21" ⇒ all present and nothing else. (A literal keys().hasOnly([...21])
+    // "size == 22" ⇒ all present and nothing else. (A literal keys().hasOnly([...22])
     // costs ~400 of the 1,000-expression budget and would cap orders at ~10 lines.)
     function validNewOrder(o, orderId) {
-      return o.size() == 21
+      return o.size() == 22
         && validCustomer(o)
         // Lifecycle: always starts awaiting deposit review, timestamped by the server
         && o.status == 'pending_payment'
@@ -223,11 +237,13 @@ service cloud.firestore {
         && (o.appliedPromo == null || o.appliedOffer == null)        // never both
         && validOffer(o.appliedOffer, o.discountAmount)
         && validPromo(o.appliedPromo, orderId)
+        && validDelivery(o)
         && validMoney(o);
     }
 
     match /orders/{orderId} {
       allow create: if validNewOrder(request.resource.data, orderId);
+      // Updates (status, deposit approval, delivery schedule, delivery fee) are admin-only.
       allow read:   if request.auth != null && (resource.data.userId == request.auth.uid || isAdmin());
       allow update: if isAdmin();
       allow delete: if isAdmin();

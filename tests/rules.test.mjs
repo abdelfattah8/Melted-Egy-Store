@@ -47,6 +47,7 @@ beforeEach(async () => {
     await setDoc(doc(db, 'products/bite1'),{ name: 'Mini Bites', price: 120, type: 'bite', pieceCount: 6, available: true, category: 'cookies' })
     await setDoc(doc(db, 'offers/off1'),   { title: 'Free Delivery', type: 'free_delivery', active: true })
     await setDoc(doc(db, 'offers/offOld'), { title: 'Expired', type: 'custom', active: false })
+    await setDoc(doc(db, 'offers/offPct'), { title: '10% off', type: 'custom', discountPercent: 10, active: true })
     await setDoc(doc(db, 'promoCodes/promo1'), { code: 'SAVE10', active: true, discountPercent: 10, usedBy: ['someone@x.com'] })
     await setDoc(doc(db, 'promoCodes/promoOff'), { code: 'OLD', active: false, discountPercent: 50, usedBy: [] })
     await setDoc(doc(db, 'settings/main'), { transferNumber: '01000000000' })
@@ -59,15 +60,21 @@ const adminDb = () => env.authenticatedContext('admin').firestore()
 
 const plainLine = (qty = 2) => ({ id: 'p1', name: 'Cookie', price: 100, quantity: qty, category: 'cookies' })
 
-/** Builds an order exactly like Checkout.jsx does. */
-function makeOrder(orderId, { uid = null, items = [plainLine()], discount = 0, deliveryFee = 85, offer = null, promo = null, email = 'guest@x.com', stockClaims = { p1: 2 }, ...overrides } = {}) {
+/**
+ * Builds an order exactly like Checkout.jsx does. Delivery is not charged at checkout:
+ * total = products after discounts; deliveryFee null + 'pending' (the admin sets it
+ * later), or 0 + 'free' when a free-delivery offer is applied.
+ */
+function makeOrder(orderId, { uid = null, items = [plainLine()], discount = 0, offer = null, promo = null, email = 'guest@x.com', stockClaims = { p1: 2 }, ...overrides } = {}) {
   const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0)
-  const total    = Math.max(0, subtotal - discount) + deliveryFee
+  const total    = Math.max(0, subtotal - discount)
   const deposit  = Math.round(total / 2)
+  const free     = offer?.type === 'free_delivery'
   return {
     userId: uid, isGuest: !uid,
     userInfo: { name: 'Test Customer', phone: '01030644972', email, address: '12 Street, Nasr City', city: 'cairo' },
-    items, subtotal, deliveryFee, total,
+    items, subtotal, total,
+    deliveryFee: free ? 0 : null, deliveryFeeStatus: free ? 'free' : 'pending',
     appliedOffer: offer, appliedPromo: promo,
     discountAmount: discount, paymentMethod: 'cash',
     requiresDeposit: true, depositAmount: deposit, remainingAmount: total - deposit, depositStatus: 'submitted',
@@ -127,7 +134,15 @@ test('box order with chosen flavors succeeds', async () => {
 test('offer order (free delivery) succeeds', async () => {
   const id = newId()
   const offer = { id: 'off1', title: 'Free Delivery', type: 'free_delivery', discountAmount: 0, giftItem: null }
-  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { offer, deliveryFee: 0 })))
+  const data = makeOrder(id, { offer })
+  if (data.deliveryFee !== 0 || data.deliveryFeeStatus !== 'free' || data.total !== 200) throw new Error('fixture wrong')
+  await assertSucceeds(placeOrder(guestDb(), id, data))
+})
+
+test('offer order (custom % discount) succeeds with delivery fee pending', async () => {
+  const id = newId()
+  const offer = { id: 'offPct', title: '10% off', type: 'custom', discountAmount: 20, giftItem: null }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { offer, discount: 20 })))
 })
 
 test('promo order succeeds and appends exactly the order email to usedBy', async () => {
@@ -173,7 +188,7 @@ test('20-line offer order succeeds', async () => {
   const id = newId()
   const items = Array.from({ length: 20 }, (_, n) => ({ id: 'p2', name: `Brownie ${n}`, price: 50, quantity: 1, category: 'brownies' }))
   const offer = { id: 'off1', title: 'Free Delivery', type: 'free_delivery', discountAmount: 0, giftItem: null }
-  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items, offer, deliveryFee: 0, stockClaims: {} }), { stock: {} }))
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items, offer, stockClaims: {} }), { stock: {} }))
 })
 
 test('logged-in user can order again after 60 s', async () => {
@@ -200,6 +215,7 @@ test('admin can do everything', async () => {
   await assertSucceeds(updateDoc(doc(a, 'orders', id), { status: 'confirmed', depositStatus: 'approved' }))
   await assertSucceeds(updateDoc(doc(a, 'orders', id), { deliverySchedule: { date: '2026-12-10', from: '09:00', to: '13:00', updatedAt: serverTimestamp() } }))
   await assertSucceeds(updateDoc(doc(a, 'orders', id), { deliverySchedule: null }))
+  await assertSucceeds(updateDoc(doc(a, 'orders', id), { deliveryFee: 120, deliveryFeeStatus: 'set' }))   // admin sets the Uber fee
   await assertSucceeds(setDoc(doc(a, 'products/new'), { name: 'New', price: 10, available: true }))
   await assertSucceeds(updateDoc(doc(a, 'products/p1'), { stock: 0, price: 120 }))
   await assertSucceeds(updateDoc(doc(a, 'promoCodes/promo1'), { active: false, usedBy: [] }))
@@ -276,7 +292,7 @@ test('ATTACK: fields too long, unknown fields, bad phone, bad items', async () =
 
 test('ATTACK: fake total / fake deposit / fake promo discount / dead offer', async () => {
   let id = newId()
-  await assertFails(placeOrder(guestDb(), id, { ...makeOrder(id), total: 1 }))                    // total ≠ subtotal − discount + delivery
+  await assertFails(placeOrder(guestDb(), id, { ...makeOrder(id), total: 1 }))                    // total ≠ subtotal − discount
   id = newId()
   await assertFails(placeOrder(guestDb(), id, { ...makeOrder(id), depositAmount: 1, remainingAmount: 284 }))
   id = newId()
@@ -285,6 +301,38 @@ test('ATTACK: fake total / fake deposit / fake promo discount / dead offer', asy
   await assertFails(placeOrder(guestDb(), id, makeOrder(id, { discount: 100, promo: { id: 'promoOff', code: 'OLD', discountPercent: 50, discountAmount: 100 } }), { promoId: 'promoOff' }))
   id = newId()
   await assertFails(placeOrder(guestDb(), id, makeOrder(id, { discount: 200, offer: { id: 'offOld', title: 'Expired', type: 'custom', discountAmount: 200, giftItem: null } })))
+})
+
+test('ATTACK: customer sets the delivery fee, or claims free delivery without the offer', async () => {
+  const free = { id: 'off1', title: 'Free Delivery', type: 'free_delivery', discountAmount: 0, giftItem: null }
+  const cases = [
+    () => ({ deliveryFee: 85 }),                                                  // fee priced by the page
+    o => ({ deliveryFee: 85, total: o.total + 85, depositAmount: Math.round((o.total + 85) / 2), remainingAmount: o.total + 85 - Math.round((o.total + 85) / 2) }),   // old "delivery in total" shape
+    () => ({ deliveryFee: 0 }),                                                   // 0 but still 'pending'
+    () => ({ deliveryFeeStatus: 'set' }),
+    () => ({ deliveryFeeStatus: 'set', deliveryFee: 10 }),
+    () => ({ deliveryFeeStatus: 'free', deliveryFee: 0 }),                        // free without any offer
+    () => ({ deliveryFeeStatus: 'free', deliveryFee: 0,                           // custom offer relabelled as free delivery
+      appliedOffer: { id: 'offPct', title: '10% off', type: 'free_delivery', discountAmount: 0, giftItem: null } }),
+    () => ({ deliveryFeeStatus: 'free', deliveryFee: 5, appliedOffer: free }),    // free offer but a fee
+    () => ({ deliveryFeeStatus: 'pending', deliveryFee: null, appliedOffer: { ...free, type: 'custom' } }),   // type ≠ real offer
+    () => ({ deliveryFeeStatus: 'waived' }),
+  ]
+  for (const [n, mk] of cases.entries()) {
+    const id = newId()
+    const base = makeOrder(id)
+    try { await assertFails(placeOrder(guestDb(), id, { ...base, ...mk(base) })) }
+    catch (e) { throw new Error(`case #${n} (${mk.toString().slice(0, 80)}) was allowed`) }
+  }
+  // Missing deliveryFeeStatus (the old 21-field order shape) is rejected
+  const id = newId()
+  const { deliveryFeeStatus: _s, ...old } = makeOrder(id)
+  await assertFails(placeOrder(guestDb(), id, old))
+  // After creation only an admin can set the fee
+  const id2 = newId()
+  await assertSucceeds(placeOrder(userDb('alice'), id2, makeOrder(id2, { uid: 'alice', email: 'alice@x.com' }), { uid: 'alice' }))
+  await assertFails(updateDoc(doc(userDb('alice'), 'orders', id2), { deliveryFee: 0, deliveryFeeStatus: 'set' }))
+  await assertFails(updateDoc(doc(guestDb(), 'orders', id2), { deliveryFee: 0, deliveryFeeStatus: 'set' }))
 })
 
 test('ATTACK: createdAt not server time; spoofed userId', async () => {

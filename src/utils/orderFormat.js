@@ -37,8 +37,9 @@ export function formatOrderDate(value) {
 // ── 50% deposit ─────────────────────────────────────────────────────────────
 
 /**
- * Deposit = 50% of the order total (delivery included), rounded to a whole EGP.
- * Must match the Firestore rule: depositAmount == math.round(total / 2.0).
+ * Deposit = 50% of the order total, rounded to a whole EGP. For new orders `total` is
+ * the PRODUCTS total after discounts (delivery is set later by the admin); older orders
+ * included delivery. Must match the Firestore rule: depositAmount == math.round(total / 2.0).
  */
 export function calcDeposit(total) {
   const t = Math.max(0, Number(total) || 0)
@@ -88,3 +89,46 @@ export function formatDeliverySchedule(schedule) {
 }
 
 export const SCHEDULE_PENDING_TEXT = 'Delivery time will be confirmed soon'
+
+// ── Delivery fee (set by the admin per order, from the Uber price) ──────────
+//
+// New orders: total = products total after discounts, deliveryFee = null and
+// deliveryFeeStatus = 'pending' until the admin sets it ('set'), or deliveryFee = 0 and
+// deliveryFeeStatus = 'free' for a free-delivery offer. Older orders have no
+// deliveryFeeStatus: their total already includes the delivery fee they were charged.
+
+export const DELIVERY_FEE_NOTE         = '+ Delivery fee: set when your order is confirmed, based on the Uber price to your address.'
+export const DELIVERY_FEE_PENDING_TEXT = 'Delivery fee: will be confirmed with your delivery time'
+export const MAX_DELIVERY_FEE          = 1000
+
+/** True for orders placed under the "admin sets the delivery fee" flow. */
+export function hasDeferredDelivery(order) {
+  return ['pending', 'set', 'free'].includes(order?.deliveryFeeStatus)
+}
+
+/**
+ * Money view of a new-flow order. fee is null while pending; due/grand are null until
+ * the fee is known. remaining = the products part still due on delivery.
+ */
+export function deliveryMoney(order) {
+  const products  = Number(order?.total) || 0
+  const remaining = Number(order?.remainingAmount) || 0
+  const status    = order?.deliveryFeeStatus
+  const fee       = status === 'free' ? 0 : (status === 'set' && typeof order.deliveryFee === 'number' ? order.deliveryFee : null)
+  return {
+    status, fee, products, remaining,
+    isFree:  status === 'free',
+    known:   fee !== null,
+    due:     fee !== null ? remaining + fee : null,
+    grand:   fee !== null ? products + fee  : null,
+  }
+}
+
+/** "01012345678" → "201012345678" (wa.me format). Returns '' when it isn't an Egyptian mobile. */
+export function egyptWhatsAppNumber(phone) {
+  const digits = String(phone || '').replace(/[^0-9]/g, '')
+  if (/^01[0-9]{9}$/.test(digits))  return '2' + digits
+  if (/^201[0-9]{9}$/.test(digits)) return digits
+  if (/^1[0-9]{9}$/.test(digits))   return '20' + digits
+  return ''
+}

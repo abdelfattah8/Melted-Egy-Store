@@ -6,8 +6,6 @@ import { computeOfferResult, getOfferProductIds } from '../utils/offerUtils'
 const CartContext = createContext()
 export function useCart() { return useContext(CartContext) }
 
-const DELIVERY_FEE = 85
-
 // A line's identity: same product + same extras combo = same line. Items without
 // extras keep their plain product id, so existing carts/logic are unaffected.
 export function cartLineKey(item) { return item.cartKey || item.id }
@@ -50,7 +48,7 @@ export function CartProvider({ children }) {
   // Auto-invalidate offer when the cart no longer meets its requirements
   useEffect(() => {
     if (!appliedOffer || cartItems.length === 0) return
-    const { isValid, reason } = computeOfferResult(appliedOffer, cartItems, DELIVERY_FEE)
+    const { isValid, reason } = computeOfferResult(appliedOffer, cartItems, 0)
     if (!isValid) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setAppliedOffer(null)
@@ -150,12 +148,11 @@ export function CartProvider({ children }) {
   function removePromo() { setAppliedPromo(null) }
 
   const subtotal        = cartItems.reduce((s, i) => s + itemUnitPrice(i) * i.quantity, 0)
-  const deliveryFee     = cartItems.length > 0 ? DELIVERY_FEE : 0
-  const total           = subtotal + deliveryFee
   const itemCount       = cartItems.reduce((s, i) => s + i.quantity, 0)
 
-  const { discountAmount: offerDiscount, finalDeliveryFee: offerDeliveryFee } =
-    computeOfferResult(appliedOffer, cartItems, deliveryFee)
+  // Delivery is not charged at checkout (the admin sets it per order), so only the
+  // offer's product discount matters here.
+  const { discountAmount: offerDiscount } = computeOfferResult(appliedOffer, cartItems, 0)
 
   const promoDiscount = appliedPromo
     ? Math.round(subtotal * appliedPromo.discountPercent / 100)
@@ -165,9 +162,9 @@ export function CartProvider({ children }) {
     <CartContext.Provider value={{
       cartItems, cartOpen, setCartOpen,
       addToCart, addToCartWithExtras, removeFromCart, updateQuantity, clearCart, addBoxToCart,
-      subtotal, deliveryFee, total, itemCount,
+      subtotal, itemCount,
       appliedOffer, applyOffer, removeOffer,
-      offerDiscount, offerDeliveryFee,
+      offerDiscount,
       appliedPromo, applyPromo, removePromo, promoDiscount,
     }}>
       {children}

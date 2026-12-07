@@ -2,14 +2,17 @@ import { useEffect, useState } from 'react'
 import { collection, getDocs, updateDoc, doc, serverTimestamp, query, where, orderBy, limit, startAfter, getCountFromServer } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faTriangleExclamation, faArrowsRotate, faEye, faXmark, faCircleCheck, faTruck, faCalendarDays, faCreditCard, faMoneyBill, faWallet } from '@fortawesome/free-solid-svg-icons'
+import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
 import { ref, getDownloadURL } from 'firebase/storage'
 import { db, storage } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import OrderDiscountLines from '../../components/OrderDiscountLines.jsx'
+import ConfirmDialog from '../../components/ConfirmDialog.jsx'
 import toast from 'react-hot-toast'
 import {
   formatOrderDate, hasDepositBreakdown, REMAINING_METHOD_LABELS,
   cairoTodayStr, formatScheduleDate, formatDeliverySchedule,
+  hasDeferredDelivery, deliveryMoney, egyptWhatsAppNumber, MAX_DELIVERY_FEE,
 } from '../../utils/orderFormat.js'
 
 const scheduleInputStyle = { padding: '9px 10px', borderRadius: 8, border: '1.5px solid #AED581', fontSize: 14, fontFamily: 'Poppins,sans-serif', boxSizing: 'border-box', background: 'white', width: '100%' }
@@ -57,7 +60,9 @@ export default function AdminOrders() {
   const [schedDate,        setSchedDate]        = useState('')
   const [schedFrom,        setSchedFrom]        = useState('')
   const [schedTo,          setSchedTo]          = useState('')
+  const [schedFee,         setSchedFee]         = useState('')     // delivery fee input (EGP), new-flow orders only
   const [schedSaving,      setSchedSaving]      = useState(false)
+  const [confirmReminder,  setConfirmReminder]  = useState(null)   // order about to be confirmed without fee/schedule
   const [proofUrl,         setProofUrl]         = useState(null)
   const [proofLoading,     setProofLoading]     = useState(false)
 
@@ -147,7 +152,14 @@ export default function AdminOrders() {
     } catch { toast.error('Failed to update status') }
   }
 
-  function handleStatusClick(order, status) {
+  function handleStatusClick(order, status, { skipReminder = false } = {}) {
+    // Friendly reminder (not a block): new-flow orders should have their delivery fee
+    // and schedule set before confirming, so the customer sees them.
+    if (status === 'confirmed' && !skipReminder && order.status !== 'confirmed' && hasDeferredDelivery(order)
+        && (!deliveryMoney(order).known || !formatDeliverySchedule(order.deliverySchedule))) {
+      setConfirmReminder(order)
+      return
+    }
     // Confirming an order whose deposit receipt is awaiting review marks the deposit approved.
     const extra = (status === 'confirmed' && order.requiresDeposit && order.depositStatus === 'submitted')
       ? { depositStatus: 'approved' } : {}
@@ -163,34 +175,91 @@ export default function AdminOrders() {
     setSchedDate(s?.date || requested)
     setSchedFrom(s?.from || '')
     setSchedTo(s?.to || '')
+    setSchedFee(o.deliveryFeeStatus === 'set' && typeof o.deliveryFee === 'number' ? String(o.deliveryFee) : '')
   }
 
+  // The fee field exists only for new-flow orders that aren't free-delivery offers.
+  const feeEditable = o => hasDeferredDelivery(o) && o.deliveryFeeStatus !== 'free'
+
+  // Saves the schedule and, for new-flow orders, the delivery fee. Either can be saved
+  // on its own (e.g. the time is known before the Uber price).
   async function saveSchedule() {
     if (!viewing) return
-    if (!schedDate || !schedFrom || !schedTo) { toast.error('Pick a date, a "From" time and a "To" time'); return }
-    if (schedDate < cairoTodayStr())          { toast.error('Delivery date can’t be in the past'); return }
-    if (schedTo <= schedFrom)                 { toast.error('"To" time must be later than "From" time'); return }
+    const withFee  = feeEditable(viewing) && schedFee.trim() !== ''
+    const anySched = !!(schedDate || schedFrom || schedTo)
+    if (!anySched && !withFee) {
+      toast.error(feeEditable(viewing) ? 'Enter the delivery schedule and/or the delivery fee' : 'Pick a date, a "From" time and a "To" time')
+      return
+    }
+    if (anySched) {
+      if (!schedDate || !schedFrom || !schedTo) { toast.error('Pick a date, a "From" time and a "To" time'); return }
+      if (schedDate < cairoTodayStr())          { toast.error('Delivery date can’t be in the past'); return }
+      if (schedTo <= schedFrom)                 { toast.error('"To" time must be later than "From" time'); return }
+    }
+    let fee = null
+    if (withFee) {
+      if (!/^[0-9]+$/.test(schedFee.trim()) || Number(schedFee) > MAX_DELIVERY_FEE) {
+        toast.error(`Delivery fee must be a whole number from 0 to ${MAX_DELIVERY_FEE} EGP`); return
+      }
+      fee = Number(schedFee)
+    }
     setSchedSaving(true)
     try {
-      const deliverySchedule = { date: schedDate, from: schedFrom, to: schedTo, updatedAt: serverTimestamp() }
-      await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule })
-      patchOrder(viewing.id, { deliverySchedule: { ...deliverySchedule, updatedAt: new Date() } })
-      toast.success('Delivery schedule saved')
-    } catch (err) { console.error(err); toast.error('Failed to save delivery schedule') }
+      const changes = {}, local = {}
+      if (anySched) {
+        const deliverySchedule = { date: schedDate, from: schedFrom, to: schedTo, updatedAt: serverTimestamp() }
+        changes.deliverySchedule = deliverySchedule
+        local.deliverySchedule   = { ...deliverySchedule, updatedAt: new Date() }
+      }
+      if (withFee) {
+        changes.deliveryFee = local.deliveryFee = fee
+        changes.deliveryFeeStatus = local.deliveryFeeStatus = 'set'
+      }
+      await updateDoc(doc(db, 'orders', viewing.id), changes)
+      patchOrder(viewing.id, local)
+      toast.success(anySched && withFee ? 'Delivery schedule and fee saved' : withFee ? 'Delivery fee saved' : 'Delivery schedule saved')
+    } catch (err) { console.error(err); toast.error('Failed to save delivery details') }
     setSchedSaving(false)
+  }
+
+  // Opens WhatsApp to the CUSTOMER with the saved delivery details.
+  function sendDetailsOnWhatsApp(order) {
+    const number = egyptWhatsAppNumber(order.userInfo?.phone)
+    if (!number) { toast.error('This order has no valid Egyptian mobile number'); return }
+    const m        = deliveryMoney(order)
+    const schedule = formatDeliverySchedule(order.deliverySchedule)
+    const name     = (order.userInfo?.name || '').trim().split(/\s+/)[0]
+    const lines = [
+      `Hello${name ? ' ' + name : ''}, this is Melted Egypt 🍪`,
+      `Here are the delivery details for your order #${order.id.slice(0, 8).toUpperCase()}:`,
+      schedule ? `🚚 ${schedule}` : '🚚 Delivery time: to be confirmed',
+    ]
+    if (hasDeferredDelivery(order)) {
+      lines.push(m.isFree ? 'Delivery fee: Free (offer)' : m.known ? `Delivery fee: ${m.fee} EGP` : 'Delivery fee: to be confirmed')
+      lines.push(m.known ? `Amount due on delivery: ${m.due} EGP` : `Amount due on delivery: ${m.remaining} EGP + delivery fee`)
+    } else {
+      lines.push(`Amount due on delivery: ${order.remainingAmount ?? order.total} EGP`)
+    }
+    lines.push(`Payment on delivery: ${REMAINING_METHOD_LABELS[order.paymentMethod] || order.paymentMethod}`)
+    lines.push('Thank you for ordering from Melted! 🍫')
+    window.open(`https://wa.me/${number}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank', 'noopener,noreferrer')
   }
 
   async function clearSchedule() {
     if (!viewing) return
     setSchedSaving(true)
     try {
-      if (viewing.deliverySchedule) {
-        await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule: null })
-        patchOrder(viewing.id, { deliverySchedule: null })
-        toast.success('Delivery schedule cleared')
+      // Clear also resets a set delivery fee back to "pending" (new-flow orders only).
+      const changes = {}
+      if (viewing.deliverySchedule) changes.deliverySchedule = null
+      if (feeEditable(viewing) && viewing.deliveryFeeStatus === 'set') { changes.deliveryFee = null; changes.deliveryFeeStatus = 'pending' }
+      if (Object.keys(changes).length) {
+        await updateDoc(doc(db, 'orders', viewing.id), changes)
+        patchOrder(viewing.id, changes)
+        toast.success('Delivery details cleared')
       }
-      setSchedDate(''); setSchedFrom(''); setSchedTo('')
-    } catch (err) { console.error(err); toast.error('Failed to clear delivery schedule') }
+      setSchedDate(''); setSchedFrom(''); setSchedTo(''); setSchedFee('')
+    } catch (err) { console.error(err); toast.error('Failed to clear delivery details') }
     setSchedSaving(false)
   }
 
@@ -254,7 +323,12 @@ export default function AdminOrders() {
                     <PaymentIcon method={o.paymentMethod} />
                   </td>
                   <td data-label="Total" style={{ fontWeight: 700, color: 'var(--brown)' }}>
-                    {o.total} EGP
+                    {hasDeferredDelivery(o) && deliveryMoney(o).known ? deliveryMoney(o).grand : o.total} EGP
+                    {hasDeferredDelivery(o) && !deliveryMoney(o).known && (
+                      <span title="Delivery fee not set yet" style={{ display: 'inline-block', marginLeft: 6, fontSize: 10, fontWeight: 700, color: 'var(--brown)', background: 'var(--cream)', border: '1px solid var(--border)', borderRadius: 4, padding: '1px 6px', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
+                        + delivery
+                      </span>
+                    )}
                     {o.appliedPromo?.code && (
                       <span title="Promo code used" style={{ display: 'inline-block', marginLeft: 6, fontSize: 10, fontWeight: 700, color: '#e53935', background: '#FFEBEE', borderRadius: 4, padding: '1px 6px', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
                         PROMO: {o.appliedPromo.code}
@@ -359,12 +433,20 @@ export default function AdminOrders() {
               </div>
             ))}
             <OrderDiscountLines order={viewing} rowStyle={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: 'var(--text-light)' }} />
-            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: 'var(--text-light)', marginTop: 4 }}>
-              <span>Delivery</span><span>{viewing.deliveryFee || 0} EGP</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0', fontWeight: 700, fontSize: 17, color: 'var(--brown-dark)', borderTop: '2px solid var(--border)', marginTop: 6 }}>
-              <span>Total</span><span>{viewing.total} EGP</span>
-            </div>
+            {hasDeferredDelivery(viewing) ? (
+              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0', fontWeight: 700, fontSize: 17, color: 'var(--brown-dark)', borderTop: '2px solid var(--border)', marginTop: 6 }}>
+                <span>Products total</span><span>{viewing.total} EGP</span>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: 'var(--text-light)', marginTop: 4 }}>
+                  <span>Delivery</span><span>{viewing.deliveryFee || 0} EGP</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '12px 0', fontWeight: 700, fontSize: 17, color: 'var(--brown-dark)', borderTop: '2px solid var(--border)', marginTop: 6 }}>
+                  <span>Total</span><span>{viewing.total} EGP</span>
+                </div>
+              </>
+            )}
 
             {(viewing.requiresDeposit || viewing.paymentProofPath || viewing.depositImageUrl) && (
               <div style={{ margin: '16px 0', padding: 16, background: 'var(--pink-light)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--pink-dark)' }}>
@@ -375,7 +457,20 @@ export default function AdminOrders() {
                     ? <><FontAwesomeIcon icon={faWallet} style={{ fontSize: 15 }} /> Deposit: {viewing.depositAmount} EGP</>
                     : <><FontAwesomeIcon icon={faCreditCard} style={{ fontSize: 15 }} /> Transfer Receipt ({PAYMENT_LABELS[viewing.paymentMethod] || viewing.paymentMethod})</>}
                 </p>
-                {hasDepositBreakdown(viewing) && (
+                {hasDepositBreakdown(viewing) && hasDeferredDelivery(viewing) && (() => {
+                  const m = deliveryMoney(viewing)
+                  return (
+                    <div style={{ fontSize: 14, marginBottom: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontWeight: 700 }}><span>Products total</span><span>{m.products} EGP</span></div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{viewing.depositAmount} EGP</span></div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}><span>Delivery fee</span><span>{m.isFree ? 'Free (offer)' : m.known ? `${m.fee} EGP` : 'Not set yet'}</span></div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0' }}><span>Due on delivery</span><span>{m.known ? `${m.due} EGP` : `${m.remaining} EGP + delivery fee`}</span></div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontWeight: 700, borderTop: '1px solid var(--pink-dark)', marginTop: 4, paddingTop: 6 }}><span>Grand total</span><span>{m.known ? `${m.grand} EGP` : `${m.products} EGP + delivery fee`}</span></div>
+                      <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 2 }}>Remaining paid by: {REMAINING_METHOD_LABELS[viewing.paymentMethod] || viewing.paymentMethod}</div>
+                    </div>
+                  )
+                })()}
+                {hasDepositBreakdown(viewing) && !hasDeferredDelivery(viewing) && (
                   <div style={{ fontSize: 14, marginBottom: 12 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', fontWeight: 700 }}><span>Total</span><span>{viewing.total} EGP</span></div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '3px 0', color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{viewing.depositAmount} EGP</span></div>
@@ -423,7 +518,7 @@ export default function AdminOrders() {
             {/* Delivery schedule — shown to the customer in My Orders */}
             <div style={{ marginTop: 20, padding: 16, background: '#F1F8E9', borderRadius: 'var(--radius-sm)', border: '1.5px solid #AED581' }}>
               <p style={{ fontSize: 11, color: '#33691E', fontWeight: 600, letterSpacing: 1, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <FontAwesomeIcon icon={faTruck} style={{ fontSize: 13 }} /> DELIVERY SCHEDULE
+                <FontAwesomeIcon icon={faTruck} style={{ fontSize: 13 }} /> DELIVERY SCHEDULE{hasDeferredDelivery(viewing) ? ' & FEE' : ''}
               </p>
               <p style={{ fontSize: 13, color: '#1B5E20', fontWeight: 600, marginBottom: 6 }}>
                 {formatDeliverySchedule(viewing.deliverySchedule) || 'Not set yet — customer sees “Delivery time will be confirmed soon”'}
@@ -446,6 +541,18 @@ export default function AdminOrders() {
                   <label style={scheduleLabelStyle}>To</label>
                   <input type="time" value={schedTo} onChange={e => setSchedTo(e.target.value)} style={scheduleInputStyle} />
                 </div>
+                {feeEditable(viewing) && (
+                  <div style={{ flex: '1 1 120px' }}>
+                    <label style={scheduleLabelStyle}>Delivery fee (EGP)</label>
+                    <input type="number" inputMode="numeric" min={0} max={MAX_DELIVERY_FEE} step={1} placeholder="Uber price" value={schedFee} onChange={e => setSchedFee(e.target.value)} style={scheduleInputStyle} />
+                  </div>
+                )}
+                {viewing.deliveryFeeStatus === 'free' && (
+                  <div style={{ flex: '1 1 120px' }}>
+                    <label style={scheduleLabelStyle}>Delivery fee</label>
+                    <div style={{ ...scheduleInputStyle, color: '#2E7D32', fontWeight: 700 }}>Free (offer)</div>
+                  </div>
+                )}
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button onClick={saveSchedule} disabled={schedSaving} style={{ flex: 1, padding: '10px', borderRadius: 8, border: 'none', background: 'var(--brown)', color: 'white', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, opacity: schedSaving ? 0.6 : 1 }}>
@@ -455,10 +562,29 @@ export default function AdminOrders() {
                   Clear
                 </button>
               </div>
+              {egyptWhatsAppNumber(viewing.userInfo?.phone) && (
+                <button onClick={() => sendDetailsOnWhatsApp(viewing)} title="Opens WhatsApp with the saved delivery details" style={{ marginTop: 10, width: '100%', padding: '10px', borderRadius: 8, border: 'none', background: '#25D366', color: 'white', fontWeight: 700, fontSize: 13, cursor: 'pointer', fontFamily: 'Poppins,sans-serif', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                  <FontAwesomeIcon icon={faWhatsapp} style={{ fontSize: 16 }} /> Send to customer on WhatsApp
+                </button>
+              )}
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!confirmReminder}
+        title="Confirm without delivery details?"
+        message={confirmReminder && `This order doesn’t have ${[
+          !deliveryMoney(confirmReminder).known && 'a delivery fee',
+          !formatDeliverySchedule(confirmReminder.deliverySchedule) && 'a delivery schedule',
+        ].filter(Boolean).join(' or ')} yet. You can set them below the status buttons — or confirm now and add them later.`}
+        confirmText="Confirm anyway"
+        cancelText="Set them first"
+        icon={<FontAwesomeIcon icon={faTruck} style={{ fontSize: 48, color: 'var(--brown)' }} />}
+        onCancel={() => setConfirmReminder(null)}
+        onConfirm={() => { const o = confirmReminder; setConfirmReminder(null); handleStatusClick(o, 'confirmed', { skipReminder: true }) }}
+      />
     </>
   )
 }

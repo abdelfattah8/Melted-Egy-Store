@@ -5,7 +5,7 @@ import { faClock, faCircleCheck, faBagShopping, faTruck, faTriangleExclamation }
 import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
 import { getSettings } from '../utils/firestoreCache.js'
 import { useAuth } from '../context/AuthContext.jsx'
-import { REMAINING_METHOD_LABELS, SCHEDULE_PENDING_TEXT } from '../utils/orderFormat.js'
+import { REMAINING_METHOD_LABELS, SCHEDULE_PENDING_TEXT, DELIVERY_FEE_PENDING_TEXT, hasDeferredDelivery } from '../utils/orderFormat.js'
 import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
 
 export default function OrderSuccess() {
@@ -82,10 +82,25 @@ export default function OrderSuccess() {
         )}
         {hasBreakdown && (
           <div style={{ marginTop: 20, padding: '14px 18px', background: 'var(--cream)', borderRadius: 'var(--radius-sm)', textAlign: 'left', maxWidth: 380, marginLeft: 'auto', marginRight: 'auto' }}>
-            <OrderDiscountLines order={state} rowStyle={row} showDelivery />
-            <div style={{ ...row, fontWeight: 700, color: 'var(--brown-dark)' }}><span>Total</span><span>{state.total} EGP</span></div>
-            <div style={{ ...row, color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{state.depositAmount} EGP</span></div>
-            <div style={row}><span>Remaining due on delivery</span><span>{state.remainingAmount} EGP</span></div>
+            {hasDeferredDelivery(state) ? (
+              <>
+                {/* Delivery is not charged at checkout — the admin sets the fee later */}
+                <OrderDiscountLines order={state} rowStyle={row} />
+                <div style={{ ...row, fontWeight: 700, color: 'var(--brown-dark)' }}><span>Total (products)</span><span>{state.total} EGP</span></div>
+                <div style={{ ...row, color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{state.depositAmount} EGP</span></div>
+                <div style={row}><span>Remaining on delivery</span><span>{state.remainingAmount} EGP{state.deliveryFeeStatus === 'free' ? '' : ' + delivery fee'}</span></div>
+                {state.deliveryFeeStatus === 'free'
+                  ? <div style={row}><span>Delivery</span><span style={{ color: '#2E7D32', fontWeight: 600 }}>Free (offer)</span></div>
+                  : <div style={{ fontSize: 12, color: 'var(--brown)', fontWeight: 600, marginTop: 4 }}>{DELIVERY_FEE_PENDING_TEXT}</div>}
+              </>
+            ) : (
+              <>
+                <OrderDiscountLines order={state} rowStyle={row} showDelivery />
+                <div style={{ ...row, fontWeight: 700, color: 'var(--brown-dark)' }}><span>Total</span><span>{state.total} EGP</span></div>
+                <div style={{ ...row, color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{state.depositAmount} EGP</span></div>
+                <div style={row}><span>Remaining due on delivery</span><span>{state.remainingAmount} EGP</span></div>
+              </>
+            )}
             <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>
               Remaining paid by: {REMAINING_METHOD_LABELS[paymentMethod] || paymentMethod}
             </div>

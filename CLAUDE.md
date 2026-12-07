@@ -21,7 +21,7 @@ E2E tests (`e2e/`, Playwright) place REAL orders in production — run deliberat
 ### State & Data Flow
 
 - **AuthContext** (`src/context/AuthContext.jsx`) — wraps Firebase Auth; exposes `currentUser` (Firebase user object) and `userData` (Firestore `users/{uid}` document). The `isAdmin` flag in `userData` gates admin access.
-- **CartContext** (`src/context/CartContext.jsx`) — cart state lives in memory and is synced to `localStorage`. Calculates delivery fee (85 EGP). Every order requires a 50% deposit (round(total / 2), see `src/utils/orderFormat.js`), enforced again by the `orders` create rule in `firestore.rules`.
+- **CartContext** (`src/context/CartContext.jsx`) — cart state lives in memory and is synced to `localStorage`. Delivery is NOT charged at checkout: the admin sets each order's fee later (Uber price) in `/admin/orders`. Every order requires a 50% deposit of the products total after discounts (round(total / 2), see `src/utils/orderFormat.js`), enforced again by the `orders` create rule in `firestore.rules`.
 - **WishlistContext** (`src/context/WishlistContext.jsx`) — same localStorage-backed pattern as cart.
 
 ### Routing (`src/App.jsx`)
@@ -49,7 +49,7 @@ React Router v7. Three protection tiers:
 
 Security rules are in `firestore.rules` and `storage.rules` — paste into the Firebase console to deploy. Always run `npm run test:rules` (tests in `tests/rules.test.mjs`) after changing them.
 
-**Checkout ↔ rules contract (keep in sync):** checkout is ONE transaction that creates the order and, in the same write, decrements stock (`stock` + `lastOrderId`, limited by the order's `stockClaims`), redeems a promo (`usedBy` + `lastOrderId`) and, for signed-in users, stamps `users/{uid}.lastOrderAt` (one order per minute). The order must have exactly the 21 fields listed in `validNewOrder()`; adding an order field requires a rules change. Max 20 cart lines per order (rules expression budget — see the PERFORMANCE NOTE in firestore.rules). The receipt is uploaded AFTER the order exists, always as JPEG, to the order's `paymentProofPath`.
+**Checkout ↔ rules contract (keep in sync):** checkout is ONE transaction that creates the order and, in the same write, decrements stock (`stock` + `lastOrderId`, limited by the order's `stockClaims`), redeems a promo (`usedBy` + `lastOrderId`) and, for signed-in users, stamps `users/{uid}.lastOrderAt` (one order per minute). The order must have exactly the 22 fields listed in `validNewOrder()`; adding an order field requires a rules change. `total` = products after discounts (no delivery); `deliveryFee: null` + `deliveryFeeStatus: 'pending'` (admin later sets the fee + `'set'`), or `0` + `'free'` only with a real free-delivery offer. Orders without `deliveryFeeStatus` are pre-change orders whose `total` already includes delivery — render them as before (`hasDeferredDelivery()` in orderFormat.js). Max 20 cart lines per order (rules expression budget — see the PERFORMANCE NOTE in firestore.rules). The receipt is uploaded AFTER the order exists, always as JPEG, to the order's `paymentProofPath`.
 
 **Cost controls:** settings, active offers, flavors and extras are cached in sessionStorage for 10 min (`src/utils/firestoreCache.js`; admin pages call `invalidateCache()` after writes). List queries use `limit()`; admin orders paginate (50 per page) and counts use aggregation queries.
 
