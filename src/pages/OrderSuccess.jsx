@@ -6,6 +6,7 @@ import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
 import { getSettings } from '../utils/firestoreCache.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import { REMAINING_METHOD_LABELS, SCHEDULE_PENDING_TEXT } from '../utils/orderFormat.js'
+import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
 
 export default function OrderSuccess() {
   const { state }  = useLocation()
@@ -81,6 +82,7 @@ export default function OrderSuccess() {
         )}
         {hasBreakdown && (
           <div style={{ marginTop: 20, padding: '14px 18px', background: 'var(--cream)', borderRadius: 'var(--radius-sm)', textAlign: 'left', maxWidth: 380, marginLeft: 'auto', marginRight: 'auto' }}>
+            <OrderDiscountLines order={state} rowStyle={row} showDelivery />
             <div style={{ ...row, fontWeight: 700, color: 'var(--brown-dark)' }}><span>Total</span><span>{state.total} EGP</span></div>
             <div style={{ ...row, color: 'var(--brown)', fontWeight: 600 }}><span>Deposit (50%) paid</span><span>{state.depositAmount} EGP</span></div>
             <div style={row}><span>Remaining due on delivery</span><span>{state.remainingAmount} EGP</span></div>

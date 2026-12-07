@@ -28,6 +28,7 @@ export default function AdminPromoCodes() {
   const [errors,        setErrors]        = useState({})
   const [saving,        setSaving]        = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(null)
+  const [viewingUses,   setViewingUses]   = useState(null)   // code whose usedBy list is open
 
   async function load() {
     setLoading(true)
@@ -143,10 +144,15 @@ export default function AdminPromoCodes() {
                     {(() => {
                       const count = c.usedBy?.length ?? 0
                       return (
-                        <span style={{ fontSize: 13, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5, color: count > 0 ? '#2E7D32' : 'var(--text-light)' }}>
+                        <button
+                          type="button"
+                          onClick={() => setViewingUses(c)}
+                          title="See who used this code"
+                          style={{ fontSize: 13, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5, color: count > 0 ? '#2E7D32' : 'var(--text-light)', background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontFamily: 'Poppins, sans-serif', textDecoration: 'underline', textUnderlineOffset: 3 }}
+                        >
                           <FontAwesomeIcon icon={faCircleCheck} style={{ fontSize: 13, color: count > 0 ? '#2E7D32' : 'var(--text-light)' }} />
-                          {count > 0 ? `Redeemed ${count}×` : 'Available'}
-                        </span>
+                          Used {count} {count === 1 ? 'time' : 'times'}
+                        </button>
                       )
                     })()}
                   </td>
@@ -159,6 +165,30 @@ export default function AdminPromoCodes() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Who used this code */}
+      {viewingUses && (
+        <div className="modal-overlay" onClick={e => e.target === e.currentTarget && setViewingUses(null)}>
+          <div className="modal" style={{ maxWidth: 440 }}>
+            <button className="modal-close" onClick={() => setViewingUses(null)}>
+              <FontAwesomeIcon icon={faXmark} style={{ fontSize: 18 }} />
+            </button>
+            <h3 style={{ marginBottom: 6 }}>Used by — <span style={{ fontFamily: 'monospace', letterSpacing: 1 }}>{viewingUses.code}</span></h3>
+            <p style={{ fontSize: 13, color: 'var(--text-light)', marginBottom: 16 }}>
+              Used {viewingUses.usedBy?.length ?? 0} {(viewingUses.usedBy?.length ?? 0) === 1 ? 'time' : 'times'}
+            </p>
+            {viewingUses.usedBy?.length > 0 ? (
+              <ol style={{ margin: 0, paddingLeft: 22, maxHeight: 320, overflowY: 'auto', fontSize: 14, wordBreak: 'break-all' }}>
+                {viewingUses.usedBy.map((email, i) => (
+                  <li key={i} style={{ padding: '5px 0', borderBottom: '1px solid var(--border)' }}>{email}</li>
+                ))}
+              </ol>
+            ) : (
+              <p style={{ fontSize: 14, color: 'var(--text-light)' }}>Nobody has used this code yet.</p>
+            )}
+          </div>
         </div>
       )}
 

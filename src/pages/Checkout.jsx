@@ -364,7 +364,6 @@ export default function Checkout() {
         // 50% deposit on EVERY order, recomputed from the verified total — never from the
         // client-displayed amount. Firestore rules re-check this split on create.
         const { deposit: verifiedDeposit, remaining: verifiedRemaining } = calcDeposit(verifiedTotal)
-        placed = { total: verifiedTotal, depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining }
 
         const orderData = {
           userId: currentUser?.uid || null, isGuest: !currentUser,
@@ -389,6 +388,13 @@ export default function Checkout() {
           // How much stock this order takes per product — Firestore rules allow a
           // customer's stock decrement only up to this claim, and only in this transaction.
           stockClaims,
+        }
+
+        // Verified totals + discount details for the confirmation screen (display only)
+        placed = {
+          total: verifiedTotal, depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining,
+          subtotal: orderData.subtotal, deliveryFee: orderData.deliveryFee, discountAmount: orderData.discountAmount,
+          appliedPromo: orderData.appliedPromo, appliedOffer: orderData.appliedOffer,
         }
 
         txn.set(newOrderRef, orderData)
@@ -723,6 +729,20 @@ export default function Checkout() {
 
             <div style={{ borderTop: '1px dashed var(--border)', margin: '8px 0' }} />
             <div className="summary-row"><span>Subtotal</span><span>{subtotal} EGP</span></div>
+            {appliedPromo && promoDiscount > 0 && (
+              <div className="summary-row" style={{ color: '#e53935', fontWeight: 600 }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <FontAwesomeIcon icon={faTag} style={{ fontSize: 14 }} /> Promo code “{appliedPromo.code}” (−{appliedPromo.discountPercent}%)
+                </span>
+                <span>−{promoDiscount} EGP</span>
+              </div>
+            )}
+            {appliedOffer && !appliedPromo && offerDiscount > 0 && (
+              <div className="summary-row" style={{ color: '#2E7D32', fontWeight: 600 }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><FontAwesomeIcon icon={faGift} style={{ fontSize: 14 }} /> Offer “{appliedOffer.title}”</span>
+                <span>−{offerDiscount} EGP</span>
+              </div>
+            )}
             <div className="summary-row">
               <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><FontAwesomeIcon icon={faTruck} style={{ fontSize: 14 }} /> Delivery</span>
               <span>
@@ -731,21 +751,6 @@ export default function Checkout() {
                   : `${offerDeliveryFee} EGP`}
               </span>
             </div>
-
-            {appliedOffer && !appliedPromo && offerDiscount > 0 && (
-              <div className="summary-row" style={{ color: '#2E7D32', fontWeight: 600 }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}><FontAwesomeIcon icon={faGift} style={{ fontSize: 14 }} /> {appliedOffer.title}</span>
-                <span>−{offerDiscount} EGP</span>
-              </div>
-            )}
-            {appliedPromo && promoDiscount > 0 && (
-              <div className="summary-row" style={{ color: '#e53935', fontWeight: 600 }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <FontAwesomeIcon icon={faTag} style={{ fontSize: 14 }} /> Promo ({appliedPromo.code})
-                </span>
-                <span>−{promoDiscount} EGP</span>
-              </div>
-            )}
 
             <div className="summary-row total"><span>Total</span><span>{discountedTotal} EGP</span></div>
             <div className="summary-row" style={{ color: 'var(--brown)', fontWeight: 600 }}>

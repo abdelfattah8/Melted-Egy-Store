@@ -80,6 +80,10 @@ export default function Footer() {
 
       <div className="footer-bottom">
         <p>© {new Date().getFullYear()} Melted Egypt — Made with 🍫</p>
+        <p className="footer-credit">
+          Designed &amp; developed by{' '}
+          <a href="https://my-portfolio-eta-seven-15.vercel.app/" target="_blank" rel="noopener noreferrer">Abdelfattah Gamal</a>
+        </p>
       </div>
     </footer>
   )

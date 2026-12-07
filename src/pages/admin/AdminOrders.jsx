@@ -5,6 +5,7 @@ import { faTriangleExclamation, faArrowsRotate, faEye, faXmark, faCircleCheck, f
 import { ref, getDownloadURL } from 'firebase/storage'
 import { db, storage } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
+import OrderDiscountLines from '../../components/OrderDiscountLines.jsx'
 import toast from 'react-hot-toast'
 import {
   formatOrderDate, hasDepositBreakdown, REMAINING_METHOD_LABELS,
@@ -252,7 +253,14 @@ export default function AdminOrders() {
                     {PAYMENT_LABELS[o.paymentMethod] || 'Cash'}
                     <PaymentIcon method={o.paymentMethod} />
                   </td>
-                  <td data-label="Total" style={{ fontWeight: 700, color: 'var(--brown)' }}>{o.total} EGP</td>
+                  <td data-label="Total" style={{ fontWeight: 700, color: 'var(--brown)' }}>
+                    {o.total} EGP
+                    {o.appliedPromo?.code && (
+                      <span title="Promo code used" style={{ display: 'inline-block', marginLeft: 6, fontSize: 10, fontWeight: 700, color: '#e53935', background: '#FFEBEE', borderRadius: 4, padding: '1px 6px', verticalAlign: 'middle', whiteSpace: 'nowrap' }}>
+                        PROMO: {o.appliedPromo.code}
+                      </span>
+                    )}
+                  </td>
                   <td data-label="Status"><span className={`status-badge status-${o.status}`}>{STATUS_LABELS[o.status] || o.status}</span></td>
                   <td className="stack-full">
                     <button className="btn-icon" onClick={() => openOrder(o)} title="View" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -350,6 +358,7 @@ export default function AdminOrders() {
                 )}
               </div>
             ))}
+            <OrderDiscountLines order={viewing} rowStyle={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: 'var(--text-light)' }} />
             <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', fontSize: 13, color: 'var(--text-light)', marginTop: 4 }}>
               <span>Delivery</span><span>{viewing.deliveryFee || 0} EGP</span>
             </div>

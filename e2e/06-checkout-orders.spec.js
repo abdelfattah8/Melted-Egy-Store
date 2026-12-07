@@ -69,7 +69,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
       await page.getByRole('button', { name: 'Apply', exact: true }).click()
       await expect(page.getByText(`Promo code applied — ${promo.discountPercent}% off!`)).toBeVisible({ timeout: 20_000 })
       discount = Math.round(subtotal * promo.discountPercent / 100)
-      const promoRow = page.locator('.summary-row').filter({ hasText: `Promo (${promo.code})` })
+      const promoRow = page.locator('.summary-row').filter({ hasText: `Promo code “${promo.code}”` })
       await expect(promoRow).toContainText(`−${discount} EGP`)
     }
     const total = Math.max(0, subtotal - discount) + 85
@@ -108,7 +108,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
       await page.getByRole('button', { name: 'Place Order' }).click()
       await expect(page.getByText('You have already used this promo code')).toBeVisible({ timeout: 30_000 })
       await expect(page).toHaveURL(/\/checkout/)
-      await expect(page.locator('.summary-row').filter({ hasText: `Promo (${promo.code})` })).toHaveCount(0)
+      await expect(page.locator('.summary-row').filter({ hasText: `Promo code “${promo.code}”` })).toHaveCount(0)
     }
 
     await page.locator('.payment-option').filter({ hasText: 'InstaPay' }).click()

@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useNavigate } from 'react-router-dom'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
 import { hasDepositBreakdown, REMAINING_METHOD_LABELS, formatDeliverySchedule, SCHEDULE_PENDING_TEXT } from '../utils/orderFormat.js'
 
 const STATUS_LABELS = {
@@ -134,6 +135,7 @@ export default function MyOrders() {
               ))}
 
               <div style={{ marginTop: 12 }}>
+                <OrderDiscountLines order={order} rowStyle={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text-light)', marginBottom: 4 }} />
                 {order.deliveryFee > 0 && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--text-light)', marginBottom: 4 }}>
                     <span>Delivery</span><span>{order.deliveryFee} EGP</span>
