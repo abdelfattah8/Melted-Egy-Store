@@ -9,9 +9,10 @@ npm run dev       # Start dev server (Vite, port 5173, HMR enabled)
 npm run build     # Production build → dist/
 npm run preview   # Preview production build locally
 npm run lint      # ESLint (flat config, eslint.config.js)
+npm run test:rules  # Firestore + Storage security-rules tests on local emulators (needs Java 21+ and firebase-tools on PATH)
 ```
 
-No test runner is configured.
+E2E tests (`e2e/`, Playwright) place REAL orders in production — run deliberately.
 
 ## Architecture
 
@@ -46,7 +47,13 @@ React Router v7. Three protection tiers:
 | `flavors` | anyone | admin only |
 | `extras` | anyone | admin only |
 
-Security rules are in `firestore.rules` — paste into the Firebase console to deploy.
+Security rules are in `firestore.rules` and `storage.rules` — paste into the Firebase console to deploy. Always run `npm run test:rules` (tests in `tests/rules.test.mjs`) after changing them.
+
+**Checkout ↔ rules contract (keep in sync):** checkout is ONE transaction that creates the order and, in the same write, decrements stock (`stock` + `lastOrderId`, limited by the order's `stockClaims`), redeems a promo (`usedBy` + `lastOrderId`) and, for signed-in users, stamps `users/{uid}.lastOrderAt` (one order per minute). The order must have exactly the 21 fields listed in `validNewOrder()`; adding an order field requires a rules change. Max 20 cart lines per order (rules expression budget — see the PERFORMANCE NOTE in firestore.rules). The receipt is uploaded AFTER the order exists, always as JPEG, to the order's `paymentProofPath`.
+
+**Cost controls:** settings, active offers, flavors and extras are cached in sessionStorage for 10 min (`src/utils/firestoreCache.js`; admin pages call `invalidateCache()` after writes). List queries use `limit()`; admin orders paginate (50 per page) and counts use aggregation queries.
+
+**App Check:** reCAPTCHA Enterprise, initialised in `src/firebase/config.jsx` only when `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` is set. Security headers (CSP etc.) are in `vercel.json` — new third-party origins must be added to the CSP.
 
 ### Key Patterns
 

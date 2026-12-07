@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs } from 'firebase/firestore'
+import { collection, getDocs, query, where, orderBy, limit, getCountFromServer, getAggregateFromServer, sum } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faBagShopping, faArrowTrendUp, faClock, faCookieBite } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../../firebase/config.jsx'
@@ -22,19 +22,24 @@ export default function AdminDashboard() {
   useEffect(() => {
     async function load() {
       try {
-        const [ordersSnap, productsSnap] = await Promise.all([
-          getDocs(collection(db, 'orders')),
-          getDocs(collection(db, 'products')),
+        // Server-side aggregation: counts/sums cost ~1 read per 1,000 orders instead of
+        // downloading every order and product on each dashboard visit.
+        const ordersCol = collection(db, 'orders')
+        const [total, revenueAgg, pending, products, recent] = await Promise.all([
+          getCountFromServer(ordersCol),
+          getAggregateFromServer(query(ordersCol, where('status', '!=', 'cancelled')), { revenue: sum('total') }),
+          getCountFromServer(query(ordersCol, where('status', 'in', ['pending_approval', 'pending_payment']))),
+          getCountFromServer(collection(db, 'products')),
+          getDocs(query(ordersCol, orderBy('createdAt', 'desc'), limit(5))),
         ])
 
-        const orders  = ordersSnap.docs.map(d => ({ id: d.id, ...d.data() }))
-        const revenue = orders.filter(o => o.status !== 'cancelled').reduce((s, o) => s + (o.total || 0), 0)
-        const pending = orders.filter(o => o.status === 'pending_approval' || o.status === 'pending_payment').length
-
-        setStats({ orders: orders.length, revenue, pending, products: productsSnap.size })
-
-        const sorted = orders.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
-        setRecent(sorted.slice(0, 5))
+        setStats({
+          orders:   total.data().count,
+          revenue:  revenueAgg.data().revenue || 0,
+          pending:  pending.data().count,
+          products: products.data().count,
+        })
+        setRecent(recent.docs.map(d => ({ id: d.id, ...d.data() })))
       } catch (err) { console.error(err) }
       setLoading(false)
     }

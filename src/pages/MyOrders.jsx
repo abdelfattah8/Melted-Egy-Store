@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firestore'
+import { collection, query, where, getDocs, limit } from 'firebase/firestore'
+import { getSettings } from '../utils/firestoreCache.js'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faBox, faCreditCard, faWallet, faTruck, faLocationDot, faXmark, faClock, faCircleCheck } from '@fortawesome/free-solid-svg-icons'
 import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
@@ -31,16 +32,16 @@ export default function MyOrders() {
     async function load() {
       if (!currentUser) return
       try {
-        const q = query(collection(db, 'orders'), where('userId', '==', currentUser.uid))
+        const q = query(collection(db, 'orders'), where('userId', '==', currentUser.uid), limit(100))
         const snap = await getDocs(q)
         const data = snap.docs
           .map(d => ({ id: d.id, ...d.data() }))
           .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
         setOrders(data)
 
-        const settingsSnap = await getDoc(doc(db, 'settings', 'main'))
-        if (settingsSnap.exists()) {
-          const num = settingsSnap.data().whatsappNumber || settingsSnap.data().transferNumber || ''
+        const settings = await getSettings()
+        if (settings) {
+          const num = settings.whatsappNumber || settings.transferNumber || ''
           setWhatsapp(num.replace(/[^0-9]/g, ''))
         }
       } catch (err) { console.error('Orders error:', err) }

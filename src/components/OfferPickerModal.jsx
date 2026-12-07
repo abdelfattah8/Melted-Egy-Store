@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { collection, getDocs, query, where, doc, getDoc } from 'firebase/firestore'
+import { collection, getDocs, query, where, doc, getDoc, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faGift, faCircleCheck, faUtensils, faBoxOpen } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../firebase/config.jsx'
@@ -24,7 +24,7 @@ async function fetchByIds(ids) {
 }
 
 async function fetchAvailable() {
-  const snap = await getDocs(query(collection(db, 'products'), where('available', '==', true)))
+  const snap = await getDocs(query(collection(db, 'products'), where('available', '==', true), limit(300)))
   return snap.docs.map(d => ({ id: d.id, ...d.data() }))
 }
 

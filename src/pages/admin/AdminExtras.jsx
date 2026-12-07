@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from 'firebase/firestore'
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, query, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faJarWheat, faPlus, faPencil, faTrash, faCircleCheck, faCircleXmark, faXmark, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons'
+import { invalidateCache } from '../../utils/firestoreCache.js'
 import { db } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
@@ -30,7 +31,7 @@ export default function AdminExtras() {
   async function load() {
     setLoading(true)
     try {
-      const snap = await getDocs(collection(db, 'extras'))
+      const snap = await getDocs(query(collection(db, 'extras'), limit(500)))
       setExtras(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.name || '').localeCompare(b.name || '')))
     } catch (err) { console.error('Extras load failed:', err); toast.error('Failed to load extras') }
     setLoading(false)
@@ -57,9 +58,11 @@ export default function AdminExtras() {
       const data = { name, price: Number(form.price), active: form.active }
       if (editing) {
         await updateDoc(doc(db, 'extras', editing.id), data)
+        invalidateCache('collection/extras')
         toast.success(`Extra "${name}" updated`)
       } else {
         await addDoc(collection(db, 'extras'), { ...data, createdAt: serverTimestamp() })
+        invalidateCache('collection/extras')
         toast.success(`Extra "${name}" added`)
       }
       closeModal()
@@ -71,6 +74,7 @@ export default function AdminExtras() {
   async function toggleActive(x) {
     try {
       await updateDoc(doc(db, 'extras', x.id), { active: x.active === false })
+      invalidateCache('collection/extras')
       setExtras(prev => prev.map(e => e.id === x.id ? { ...e, active: e.active === false } : e))
       toast.success(`"${x.name}" ${x.active !== false ? 'deactivated' : 'activated'}`)
     } catch (err) { console.error(err); toast.error('Failed to update') }
@@ -79,6 +83,7 @@ export default function AdminExtras() {
   async function handleDelete(x) {
     try {
       await deleteDoc(doc(db, 'extras', x.id))
+      invalidateCache('collection/extras')
       setExtras(prev => prev.filter(e => e.id !== x.id))
       toast.success(`Extra "${x.name}" deleted`)
     } catch (err) { console.error(err); toast.error('Failed to delete') }

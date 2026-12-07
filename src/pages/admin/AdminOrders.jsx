@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, updateDoc, doc, serverTimestamp } from 'firebase/firestore'
+import { collection, getDocs, updateDoc, doc, serverTimestamp, query, where, orderBy, limit, startAfter, getCountFromServer } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faTriangleExclamation, faArrowsRotate, faEye, faXmark, faCircleCheck, faTruck, faCalendarDays, faCreditCard, faMoneyBill, faWallet } from '@fortawesome/free-solid-svg-icons'
 import { ref, getDownloadURL } from 'firebase/storage'
@@ -13,6 +13,12 @@ import {
 
 const scheduleInputStyle = { padding: '9px 10px', borderRadius: 8, border: '1.5px solid #AED581', fontSize: 14, fontFamily: 'Poppins,sans-serif', boxSizing: 'border-box', background: 'white', width: '100%' }
 const scheduleLabelStyle = { fontSize: 12, fontWeight: 600, color: '#33691E', display: 'block', marginBottom: 4 }
+
+// Orders load newest-first, PAGE_SIZE at a time ("Load more"). Status tabs query that
+// status directly; tab counts use server-side count() aggregation (about 1 read per
+// 1,000 orders) instead of downloading every order.
+const PAGE_SIZE       = 50
+const STATUS_TAB_MAX  = 200
 
 const ALL_STATUSES = ['pending_payment', 'pending_approval', 'confirmed', 'preparing', 'delivered', 'cancelled']
 
@@ -42,6 +48,10 @@ export default function AdminOrders() {
   const [orders,           setOrders]           = useState([])
   const [loading,          setLoading]          = useState(true)
   const [filter,           setFilter]           = useState('all')
+  const [counts,           setCounts]           = useState({})
+  const [cursor,           setCursor]           = useState(null)   // last doc of the loaded 'all' pages
+  const [hasMore,          setHasMore]          = useState(false)
+  const [loadingMore,      setLoadingMore]      = useState(false)
   const [viewing,          setViewing]          = useState(null)
   const [schedDate,        setSchedDate]        = useState('')
   const [schedFrom,        setSchedFrom]        = useState('')
@@ -70,25 +80,69 @@ export default function AdminOrders() {
   }, [viewing?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  async function load() {
+  const byNewest = (a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)
+  const toOrders = snap => snap.docs.map(d => ({ id: d.id, ...d.data() }))
+
+  async function loadCounts() {
+    try {
+      const ordersCol = collection(db, 'orders')
+      const [total, ...perStatus] = await Promise.all([
+        getCountFromServer(ordersCol),
+        ...ALL_STATUSES.map(s => getCountFromServer(query(ordersCol, where('status', '==', s)))),
+      ])
+      const next = { all: total.data().count }
+      ALL_STATUSES.forEach((s, i) => { next[s] = perStatus[i].data().count })
+      setCounts(next)
+    } catch (err) { console.error('Order counts failed:', err) }
+  }
+
+  async function load(activeFilter = filter) {
     setLoading(true)
     try {
-      const snap = await getDocs(collection(db, 'orders'))
-      const all = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a,b) => (b.createdAt?.seconds||0)-(a.createdAt?.seconds||0))
-      setOrders(all)
+      if (activeFilter === 'all') {
+        const snap = await getDocs(query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(PAGE_SIZE)))
+        setOrders(toOrders(snap))
+        setCursor(snap.docs[snap.docs.length - 1] || null)
+        setHasMore(snap.size === PAGE_SIZE)
+      } else {
+        // Single-field equality query (no composite index needed), sorted here.
+        const snap = await getDocs(query(collection(db, 'orders'), where('status', '==', activeFilter), limit(STATUS_TAB_MAX)))
+        setOrders(toOrders(snap).sort(byNewest))
+        setCursor(null)
+        setHasMore(false)
+      }
     } catch (err) { console.error(err) }
     setLoading(false)
+    loadCounts()
+  }
+
+  async function loadMore() {
+    if (!cursor) return
+    setLoadingMore(true)
+    try {
+      const snap = await getDocs(query(collection(db, 'orders'), orderBy('createdAt', 'desc'), startAfter(cursor), limit(PAGE_SIZE)))
+      setOrders(prev => [...prev, ...toOrders(snap)])
+      setCursor(snap.docs[snap.docs.length - 1] || null)
+      setHasMore(snap.size === PAGE_SIZE)
+    } catch (err) { console.error(err); toast.error('Failed to load more orders') }
+    setLoadingMore(false)
   }
 
   // eslint-disable-next-line react-hooks/set-state-in-effect
-  useEffect(() => { load() }, [])
+  useEffect(() => { load(filter) }, [filter]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Apply a saved change to the loaded list without re-downloading it.
+  function patchOrder(orderId, changes) {
+    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, ...changes } : o))
+    if (viewing?.id === orderId) setViewing(prev => ({ ...prev, ...changes }))
+  }
 
   async function updateStatus(orderId, status, extra = {}) {
     try {
       await updateDoc(doc(db, 'orders', orderId), { status, ...extra })
       toast.success('Status updated')
-      load()
-      if (viewing?.id === orderId) setViewing(prev => ({ ...prev, status, ...extra }))
+      patchOrder(orderId, { status, ...extra })
+      loadCounts()
     } catch { toast.error('Failed to update status') }
   }
 
@@ -119,9 +173,8 @@ export default function AdminOrders() {
     try {
       const deliverySchedule = { date: schedDate, from: schedFrom, to: schedTo, updatedAt: serverTimestamp() }
       await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule })
-      setViewing(prev => ({ ...prev, deliverySchedule: { ...deliverySchedule, updatedAt: new Date() } }))
+      patchOrder(viewing.id, { deliverySchedule: { ...deliverySchedule, updatedAt: new Date() } })
       toast.success('Delivery schedule saved')
-      load()
     } catch (err) { console.error(err); toast.error('Failed to save delivery schedule') }
     setSchedSaving(false)
   }
@@ -132,9 +185,8 @@ export default function AdminOrders() {
     try {
       if (viewing.deliverySchedule) {
         await updateDoc(doc(db, 'orders', viewing.id), { deliverySchedule: null })
-        setViewing(prev => ({ ...prev, deliverySchedule: null }))
+        patchOrder(viewing.id, { deliverySchedule: null })
         toast.success('Delivery schedule cleared')
-        load()
       }
       setSchedDate(''); setSchedFrom(''); setSchedTo('')
     } catch (err) { console.error(err); toast.error('Failed to clear delivery schedule') }
@@ -143,7 +195,7 @@ export default function AdminOrders() {
 
   const filters  = ['all', ...ALL_STATUSES]
   const filtered = filter === 'all' ? orders : orders.filter(o => o.status === filter)
-  const needsAttention = orders.filter(o => o.status === 'pending_payment' || o.status === 'pending_approval').length
+  const needsAttention = (counts.pending_payment || 0) + (counts.pending_approval || 0)
 
   return (
     <>
@@ -156,7 +208,7 @@ export default function AdminOrders() {
             </div>
           )}
         </div>
-        <button className="btn btn-outline btn-sm" onClick={load} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <button className="btn btn-outline btn-sm" onClick={() => load()} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <FontAwesomeIcon icon={faArrowsRotate} style={{ fontSize: 14 }} /> Refresh
         </button>
       </div>
@@ -164,7 +216,7 @@ export default function AdminOrders() {
       {/* Filter tabs */}
       <div className="category-tabs" style={{ marginBottom: 24 }}>
         {filters.map(s => {
-          const count = s === 'all' ? orders.length : orders.filter(o => o.status === s).length
+          const count = counts[s] ?? (s === 'all' ? orders.length : orders.filter(o => o.status === s).length)
           return (
             <button key={s} className={`category-tab ${filter === s ? 'active' : ''}`}
               onClick={() => setFilter(s)} style={{ fontSize: 12 }}>
@@ -211,6 +263,13 @@ export default function AdminOrders() {
               ))}
             </tbody>
           </table>
+          {filter === 'all' && hasMore && (
+            <div style={{ textAlign: 'center', padding: 16 }}>
+              <button className="btn btn-outline btn-sm" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? 'Loading…' : 'Load more orders'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

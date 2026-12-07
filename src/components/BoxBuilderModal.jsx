@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faXmark, faBoxOpen, faCircleCheck, faMinus, faPlus } from '@fortawesome/free-solid-svg-icons'
-import { collection, getDocs, query, where } from 'firebase/firestore'
+import { collection, getDocs, query, where, limit } from 'firebase/firestore'
 import { db } from '../firebase/config.jsx'
 import { useCart } from '../context/CartContext.jsx'
 import { InlineLoader } from './Loader.jsx'
@@ -39,7 +39,8 @@ export default function BoxBuilderModal({ box, onClose, onAdded }) {
         const snap = await getDocs(
           query(collection(db, 'products'),
             where('category', '==', box.category),
-            where('available', '==', true))
+            where('available', '==', true),
+            limit(200))
         )
         // Box flavors come from plain products only — boxes and bites are excluded
         setFlavors(

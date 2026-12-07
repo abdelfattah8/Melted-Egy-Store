@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { collection, getDocs, query, where } from 'firebase/firestore'
+import { collection, getDocs, query, where, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faCookieBite, faLayerGroup, faCakeCandles, faMugHot, faWandMagicSparkles, faMagnifyingGlass, faBoxOpen } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../firebase/config.jsx'
@@ -9,6 +9,9 @@ import ProductCard from '../components/ProductCard.jsx'
 import SearchBar from '../components/SearchBar.jsx'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+
+// Safety cap on how many products one query can return (cost control).
+const PRODUCT_LIMIT = 300
 
 // Bare category keys — each is a top-level tab (also matches ?cat= links from Home)
 const CATS = ['cookies', 'brownies', 'cheesecake', 'tiramisu']
@@ -62,11 +65,11 @@ export default function Shop() {
         // Type discrimination (bites vs boxes) is applied client-side.
         let q
         if (activeCategory === 'new') {
-          q = query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true))
+          q = query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(PRODUCT_LIMIT))
         } else if (CATS.includes(activeCategory)) {
-          q = query(collection(db, 'products'), where('category', '==', activeCategory), where('available', '==', true))
+          q = query(collection(db, 'products'), where('category', '==', activeCategory), where('available', '==', true), limit(PRODUCT_LIMIT))
         } else {
-          q = query(collection(db, 'products'), where('available', '==', true))
+          q = query(collection(db, 'products'), where('available', '==', true), limit(PRODUCT_LIMIT))
         }
 
         const snap = await getDocs(q)

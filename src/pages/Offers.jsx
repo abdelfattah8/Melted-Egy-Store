@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { collection, getDocs, query, where } from 'firebase/firestore'
+import { collection, getDocs, query, where, documentId } from 'firebase/firestore'
+import { getActiveOffers } from '../utils/firestoreCache.js'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faGift, faCartShopping, faCircleCheck, faTruck, faWandMagicSparkles, faCookieBite, faClock, faBagShopping } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../firebase/config.jsx'
@@ -31,12 +32,16 @@ export default function Offers() {
   useEffect(() => {
     async function load() {
       try {
-        const [offSnap, prodSnap] = await Promise.all([
-          getDocs(query(collection(db, 'offers'), where('active', '==', true))),
-          getDocs(collection(db, 'products')),
-        ])
-        setOffers(offSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-        setProducts(prodSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+        // Only the products the active offers link to — not the whole catalogue.
+        const activeOffers = await getActiveOffers()
+        const ids = [...new Set(activeOffers.flatMap(o => getOfferProductIds(o)))]
+        const batches = []
+        for (let i = 0; i < ids.length; i += 30) {
+          batches.push(getDocs(query(collection(db, 'products'), where(documentId(), 'in', ids.slice(i, i + 30)))))
+        }
+        const prodSnaps = await Promise.all(batches)
+        setOffers(activeOffers)
+        setProducts(prodSnaps.flatMap(snap => snap.docs.map(d => ({ id: d.id, ...d.data() }))))
       } catch (err) { console.error('Offers load failed:', err) }
       setLoading(false)
     }

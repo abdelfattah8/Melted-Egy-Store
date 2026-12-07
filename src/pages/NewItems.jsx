@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { collection, getDocs, query, where } from 'firebase/firestore'
+import { collection, getDocs, query, where, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faWandMagicSparkles } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../firebase/config.jsx'
@@ -16,7 +16,7 @@ export default function NewItems() {
   useEffect(() => {
     async function load() {
       try {
-        const q = query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true))
+        const q = query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(200))
         const snap = await getDocs(q)
         setProducts(snap.docs.map(d => ({ id: d.id, ...d.data() })))
       } catch (err) { console.error(err) }

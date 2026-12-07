@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { collection, serverTimestamp, doc, getDoc, runTransaction, query, where, getDocs, arrayUnion } from 'firebase/firestore'
+import { collection, serverTimestamp, doc, runTransaction, query, where, getDocs, arrayUnion } from 'firebase/firestore'
 import { computeOfferResult, getOfferDisplayUnits } from '../utils/offerUtils'
 import { ref, uploadBytesResumable } from 'firebase/storage'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
@@ -10,14 +10,29 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useCart, cartLineKey, itemUnitPrice } from '../context/CartContext.jsx'
 import SEO from '../components/SEO.jsx'
 import { calcDeposit, REMAINING_METHOD_LABELS } from '../utils/orderFormat.js'
+import { normalizeEgyptPhone, isValidEgyptPhone, PHONE_ERROR } from '../utils/phone.js'
+import { getSettings } from '../utils/firestoreCache.js'
+
+// Limits mirrored from firestore.rules (validNewOrder) so customers get a clear message
+// instead of a generic rules rejection.
+const MAX_ORDER_LINES    = 20
+const MAX_NAME           = 80
+const MAX_EMAIL          = 120
+const MAX_ADDRESS        = 300
+const MAX_NOTE           = 500
+const ORDER_COOLDOWN_MS  = 60_000
+const LAST_ORDER_KEY     = 'melted_last_order_at'
 import toast from 'react-hot-toast'
 
 function validateForm(form) {
   const errs = {}
   if (!form.name.trim())                                    errs.name    = 'Name is required'
-  if (!/^01\d{9}$/.test(form.phone))                       errs.phone   = 'Enter a valid Egyptian number (01xxxxxxxxx)'
+  else if (form.name.trim().length > MAX_NAME)              errs.name    = `Name must be ${MAX_NAME} characters or fewer`
+  if (!isValidEgyptPhone(form.phone))                       errs.phone   = PHONE_ERROR
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email))     errs.email   = 'Enter a valid email address'
+  else if (form.email.trim().length > MAX_EMAIL)            errs.email   = 'Email address is too long'
   if (!form.address.trim())                                 errs.address = 'Address is required'
+  else if (form.address.trim().length > MAX_ADDRESS)        errs.address = `Address must be ${MAX_ADDRESS} characters or fewer`
   return errs
 }
 
@@ -49,35 +64,39 @@ function getTomorrowStr() {
   return d.toISOString().split('T')[0]
 }
 
-// Downscale + re-encode an image (canvas) so it is comfortably under the 5 MB Storage
-// limit no matter how large the original phone photo is. Falls back to the original file
-// if anything goes wrong or compression wouldn't help.
-async function compressImage(file, maxWidth = 1200, quality = 0.8) {
-  if (!file.type?.startsWith('image/')) return file
+// Convert ANY receipt image the browser can open — JPG, PNG, WebP, and iPhone HEIC
+// (Safari decodes HEIC natively; iOS also hands web pages a JPEG copy) — into a JPEG,
+// downscaled so it is comfortably under the 5 MB Storage limit. Storage rules accept
+// only image/jpeg|png|webp, and the order's paymentProofPath always ends in .jpg.
+// Throws if the browser can't decode the file, so the customer sees a clear message.
+async function toReceiptJpeg(file, maxWidth = 1600) {
+  const url = URL.createObjectURL(file)
   try {
-    const dataUrl = await new Promise((res, rej) => {
-      const reader = new FileReader()
-      reader.onload  = () => res(reader.result)
-      reader.onerror = rej
-      reader.readAsDataURL(file)
-    })
     const img = await new Promise((res, rej) => {
       const i = new Image()
       i.onload  = () => res(i)
-      i.onerror = rej
-      i.src = dataUrl
+      i.onerror = () => rej(new Error('decode_failed'))
+      i.src = url
     })
-    const scale  = Math.min(1, maxWidth / img.width)
+    const scale  = Math.min(1, maxWidth / (img.naturalWidth || img.width))
     const canvas = document.createElement('canvas')
-    canvas.width  = Math.round(img.width  * scale)
-    canvas.height = Math.round(img.height * scale)
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', quality))
-    return blob && blob.size < file.size ? blob : file
-  } catch {
-    return file
+    canvas.width  = Math.max(1, Math.round((img.naturalWidth || img.width)  * scale))
+    canvas.height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale))
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#fff'                       // transparent PNGs → white, not black
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    for (const quality of [0.85, 0.7, 0.5]) {
+      const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', quality))
+      if (blob && blob.size < 4.5 * 1024 * 1024) return blob
+    }
+    throw new Error('too_large')
+  } finally {
+    URL.revokeObjectURL(url)
   }
 }
+
+const sleep = ms => new Promise(res => setTimeout(res, ms))
 
 // Map Firebase Storage error codes to clear, specific user-facing messages.
 function uploadErrorMessage(err) {
@@ -108,6 +127,7 @@ export default function Checkout() {
   const [loading,        setLoading]        = useState(false)
   const [formErrors,     setFormErrors]     = useState({})
   const [orderNote,      setOrderNote]      = useState('')
+  const [honeypot,       setHoneypot]       = useState('')
   const [deliveryDate,   setDeliveryDate]   = useState('')
   const [promoInput,     setPromoInput]     = useState('')
   const [promoLoading,   setPromoLoading]   = useState(false)
@@ -138,8 +158,8 @@ export default function Checkout() {
   useEffect(() => {
     async function loadSettings() {
       try {
-        const snap = await getDoc(doc(db, 'settings', 'main'))
-        if (snap.exists()) setSettings(snap.data())
+        const data = await getSettings()
+        if (data) setSettings(data)
       } catch (err) { console.error('Settings load failed:', err) }
     }
     loadSettings()
@@ -153,15 +173,24 @@ export default function Checkout() {
     else updateQuantity(cartLineKey(item), newQty)
   }
 
-  function handleReceiptFile(e) {
+  async function handleReceiptFile(e) {
     const file = e.target.files[0]
+    e.target.value = ''   // allow re-selecting the same file after an error
     if (!file) return
-    if (!file.type.startsWith('image/')) { toast.error('Please select an image file'); return }
-    // Large phone photos are fine — they're compressed before upload. Cap the raw file
+    // Some browsers report HEIC with an empty type, so accept by extension too.
+    const looksLikeImage = file.type.startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name)
+    if (!looksLikeImage)               { toast.error('Please select an image file (JPG, PNG or a phone photo)'); return }
+    // Large phone photos are fine — they're re-encoded below. Cap the raw file
     // generously so we don't choke the browser on something enormous.
-    if (file.size > 20 * 1024 * 1024)    { toast.error('Image must be under 20MB'); return }
-    setDepositFile(file)
-    setDepositPreview(URL.createObjectURL(file))
+    if (file.size > 20 * 1024 * 1024)  { toast.error('Image must be under 20MB'); return }
+    try {
+      const jpeg = await toReceiptJpeg(file)
+      setDepositFile(jpeg)
+      setDepositPreview(URL.createObjectURL(jpeg))
+    } catch {
+      setDepositFile(null); setDepositPreview(null)
+      toast.error('We couldn’t read this photo. Please upload a screenshot of the transfer (JPG or PNG).', { duration: 6000 })
+    }
   }
 
   if (cartItems.length === 0) {
@@ -200,10 +229,27 @@ export default function Checkout() {
   }
 
   async function handleSubmit() {
-    const errs = validateForm(form)
+    // Honeypot: a hidden field real customers never see. Form-filling bots fill it.
+    if (honeypot) { toast.error('Something went wrong, please try again'); return }
+
+    const normalizedPhone = normalizeEgyptPhone(form.phone)
+    const checked = { ...form, phone: normalizedPhone }
+    if (normalizedPhone !== form.phone) setForm(checked)
+    const errs = validateForm(checked)
     setFormErrors(errs)
     if (Object.keys(errs).length) { toast.error('Please fix the errors below'); return }
+    if (orderNote.trim().length > MAX_NOTE) { toast.error(`Order note must be ${MAX_NOTE} characters or fewer`); return }
+    if (cartItems.length > MAX_ORDER_LINES) {
+      toast.error(`An order can have up to ${MAX_ORDER_LINES} different items. Please split it into two orders, or contact us on WhatsApp.`, { duration: 7000 })
+      return
+    }
     if (!depositFile) { toast.error('Please upload your deposit transfer receipt'); return }
+
+    // Client-side cooldown (guests + signed-in). Signed-in customers are also limited by
+    // Firestore rules (users/{uid}.lastOrderAt); App Check covers scripted abuse.
+    const last = Number(localStorage.getItem(LAST_ORDER_KEY) || 0)
+    const waitMs = last + ORDER_COOLDOWN_MS - Date.now()
+    if (waitMs > 0) { toast.error(`Please wait ${Math.ceil(waitMs / 1000)} seconds before placing another order`); return }
 
     setLoading(true)
     const allIds = [...new Set([...cartItems.map(i => i.id), ...(appliedOffer?.selectedItems || []).map(s => s.id)])]
@@ -211,33 +257,14 @@ export default function Checkout() {
     let stockErrors = []
     let placed = null   // verified totals, passed to the confirmation screen
 
-    // Upload the payment proof BEFORE creating the order. The order id is generated
-    // client-side above, so we can write to deposits/{orderId}/{file} up front. This avoids a
-    // post-creation updateDoc on the order (Firestore rules only allow admins to update
-    // orders), and uploading first means a failed upload never leaves a silent, receipt-less
-    // order behind.
+    // The receipt is uploaded AFTER the order exists: Storage rules only accept
+    // deposits/{orderId}/{file} when orders/{orderId} exists, is pending_payment and names
+    // exactly this path. The path is fixed now so the order can store it.
     //
-    // IMPORTANT: the customer must NOT call getDownloadURL() here — Storage read on
-    // deposits/ is restricted (admin-only in practice), so the read-back was returning 403
-    // and being treated as a failed upload. Instead we persist the storage PATH on the order
-    // and let the admin panel resolve the URL (the admin is authenticated and may read).
-    let paymentProofPath = null
-    if (depositFile) {
-      try {
-        const toUpload    = await compressImage(depositFile)
-        const contentType = toUpload.type === 'image/png' ? 'image/png' : 'image/jpeg'
-        const ext         = contentType === 'image/png' ? 'png' : 'jpg'
-        paymentProofPath  = `deposits/${newOrderRef.id}/proof_${Date.now()}.${ext}`
-        const task = uploadBytesResumable(ref(storage, paymentProofPath), toUpload, { contentType })
-        await new Promise((res, rej) => task.on('state_changed', null, rej, res))
-      } catch (err) {
-        // Log the full error + code (e.g. storage/unauthorized) so failures are diagnosable.
-        console.error('Payment proof upload failed:', err, '· code:', err?.code)
-        toast.error(uploadErrorMessage(err), { duration: 6000 })
-        setLoading(false)
-        return
-      }
-    }
+    // IMPORTANT: the customer must NOT call getDownloadURL() — reading deposits/ is
+    // admin-only. We persist the storage PATH and the admin panel resolves the URL.
+    const paymentProofPath = `deposits/${newOrderRef.id}/proof_${Date.now()}.jpg`
+    const customerEmail    = checked.email.toLowerCase().trim()
 
     try {
       await runTransaction(db, async (txn) => {
@@ -284,6 +311,11 @@ export default function Checkout() {
           throw err
         }
 
+        const stockClaims = {}
+        for (const id of Object.keys(qtyById)) {
+          if (typeof stockMap[id] === 'number') stockClaims[id] = Math.min(qtyById[id], 100)
+        }
+
         const verifiedItems    = cartItems.map(i => {
           const base = { id: i.id, name: i.name, price: priceMap[i.id] ?? i.price, quantity: Math.min(i.quantity, stockMap[i.id] ?? 100), category: i.category }
           if (i.type === 'box') { base.type = 'box'; base.boxChoices = i.boxChoices || [] }
@@ -315,8 +347,7 @@ export default function Checkout() {
         if (appliedPromo) {
           promoRef = doc(db, 'promoCodes', appliedPromo.id)
           const promoSnap = await txn.get(promoRef)
-          const checkoutEmail = form.email.toLowerCase().trim()
-          const emailAlreadyUsed = (promoSnap.data()?.usedBy || []).includes(checkoutEmail)
+          const emailAlreadyUsed = (promoSnap.data()?.usedBy || []).includes(customerEmail)
           if (!promoSnap.exists() || !promoSnap.data().active || emailAlreadyUsed) {
             const promoMsg = !promoSnap.exists()     ? 'Promo code no longer exists'
               : !promoSnap.data().active             ? 'Promo code is no longer active'
@@ -337,7 +368,7 @@ export default function Checkout() {
 
         const orderData = {
           userId: currentUser?.uid || null, isGuest: !currentUser,
-          userInfo: { name: form.name.trim(), phone: form.phone.trim(), email: form.email.toLowerCase().trim(), address: form.address.trim(), city },
+          userInfo: { name: checked.name.trim(), phone: normalizedPhone, email: customerEmail, address: checked.address.trim(), city },
           // Stored item price = unit price INCLUDING extras so existing order views
           // (price × quantity) stay correct; basePrice + extras keep the breakdown.
           items: verifiedItems.map(i => i.extras?.length
@@ -355,30 +386,57 @@ export default function Checkout() {
           discountAmount: verifiedEffectiveDiscount, paymentMethod, requiresDeposit: true,
           depositAmount: verifiedDeposit, remainingAmount: verifiedRemaining, depositStatus: 'submitted', paymentProofPath,
           orderNote: orderNote.trim() || null, deliveryDate: deliveryDate || null, status: 'pending_payment', createdAt: serverTimestamp(),
+          // How much stock this order takes per product — Firestore rules allow a
+          // customer's stock decrement only up to this claim, and only in this transaction.
+          stockClaims,
         }
 
         txn.set(newOrderRef, orderData)
 
-        // Append customer email to usedBy — atomic with order creation, enforces one-use-per-email
-        if (promoRef) txn.update(promoRef, { usedBy: arrayUnion(form.email.toLowerCase().trim()) })
+        // Append customer email to usedBy — atomic with order creation, enforces one-use-per-email.
+        // lastOrderId lets the rules verify this redemption belongs to the new order.
+        if (promoRef) txn.update(promoRef, { usedBy: arrayUnion(customerEmail), lastOrderId: newOrderRef.id })
 
-        // One decrement per product — lines of the same product are aggregated above
-        for (const id of Object.keys(qtyById)) {
-          const s = stockMap[id]
-          if (typeof s === 'number') {
-            txn.update(doc(db, 'products', id), { stock: Math.max(0, s - Math.min(qtyById[id], 100)) })
-          }
+        // One decrement per product — lines of the same product are aggregated above.
+        // lastOrderId lets the rules check the decrement against this order's stockClaims.
+        for (const id of Object.keys(stockClaims)) {
+          txn.update(doc(db, 'products', id), { stock: Math.max(0, stockMap[id] - stockClaims[id]), lastOrderId: newOrderRef.id })
         }
-      })
 
-      clearCart(); removeOffer(); removePromo()
-      toast.success('Order placed successfully! 🎉')
-      navigate('/order-success', { state: { orderId: newOrderRef.id, requiresDeposit: true, paymentMethod, ...placed } })
+        // Signed-in customers: stamp the order time (rules allow one order per minute).
+        if (currentUser) txn.set(doc(db, 'users', currentUser.uid), { lastOrderAt: serverTimestamp() }, { merge: true })
+      })
     } catch (err) {
       if (err.isStockError) stockErrors.forEach(msg => toast.error(msg, { duration: 5000 }))
       else if (err.isPromoError) { removePromo(); toast.error(err.promoMsg, { duration: 5000 }) }
+      else if (err?.code === 'permission-denied') {
+        console.error('Order rejected by security rules:', err)
+        toast.error('We couldn’t place this order. If you just placed one, please wait a minute and try again — or contact us on WhatsApp.', { duration: 7000 })
+      }
       else { console.error('Order placement error:', err); toast.error('Something went wrong, please try again') }
+      setLoading(false)
+      return
     }
+
+    // Order exists → upload the receipt to the path stored on it (retry a few times).
+    localStorage.setItem(LAST_ORDER_KEY, String(Date.now()))
+    let receiptUploaded = false
+    for (let attempt = 1; attempt <= 3 && !receiptUploaded; attempt++) {
+      try {
+        const task = uploadBytesResumable(ref(storage, paymentProofPath), depositFile, { contentType: 'image/jpeg' })
+        await new Promise((res, rej) => task.on('state_changed', null, rej, res))
+        receiptUploaded = true
+      } catch (err) {
+        // Log the full error + code (e.g. storage/unauthorized) so failures are diagnosable.
+        console.error(`Receipt upload attempt ${attempt} failed:`, err, '· code:', err?.code)
+        if (attempt < 3) await sleep(1500 * attempt)
+        else toast.error(uploadErrorMessage(err), { duration: 6000 })
+      }
+    }
+
+    clearCart(); removeOffer(); removePromo()
+    if (receiptUploaded) toast.success('Order placed successfully! 🎉')
+    navigate('/order-success', { state: { orderId: newOrderRef.id, requiresDeposit: true, paymentMethod, receiptUploadFailed: !receiptUploaded, ...placed } })
     setLoading(false)
   }
 
@@ -409,18 +467,18 @@ export default function Checkout() {
             <div className="form-row">
               <div className="form-group">
                 <label className="form-label">Full Name</label>
-                <input placeholder="Your name" value={form.name} onChange={set('name')} className={formErrors.name ? 'error' : ''} />
+                <input placeholder="Your name" maxLength={MAX_NAME} value={form.name} onChange={set('name')} className={formErrors.name ? 'error' : ''} />
                 <FieldError errors={formErrors} name="name" />
               </div>
               <div className="form-group">
                 <label className="form-label">Phone Number</label>
-                <input placeholder="01xxxxxxxxx" value={form.phone} onChange={set('phone')} className={formErrors.phone ? 'error' : ''} />
+                <input type="tel" inputMode="tel" autoComplete="tel" placeholder="01xxxxxxxxx" maxLength={20} value={form.phone} onChange={set('phone')} onBlur={() => setForm(f => ({ ...f, phone: normalizeEgyptPhone(f.phone) }))} className={formErrors.phone ? 'error' : ''} />
                 <FieldError errors={formErrors} name="phone" />
               </div>
             </div>
             <div className="form-group">
               <label className="form-label">Email</label>
-              <input type="email" placeholder="you@example.com" value={form.email} onChange={set('email')} className={formErrors.email ? 'error' : ''} />
+              <input type="email" placeholder="you@example.com" maxLength={MAX_EMAIL} value={form.email} onChange={set('email')} className={formErrors.email ? 'error' : ''} />
               <FieldError errors={formErrors} name="email" />
             </div>
           </div>
@@ -441,8 +499,13 @@ export default function Checkout() {
             </div>
             <div className="form-group" style={{ marginTop: 20 }}>
               <label className="form-label">Full Address</label>
-              <input placeholder="Area, Street, Building number..." value={form.address} onChange={set('address')} className={formErrors.address ? 'error' : ''} />
+              <input placeholder="Area, Street, Building number..." maxLength={MAX_ADDRESS} value={form.address} onChange={set('address')} className={formErrors.address ? 'error' : ''} />
               <FieldError errors={formErrors} name="address" />
+            </div>
+            {/* Honeypot — invisible to people (off-screen, not focusable, hidden from screen
+                readers). Bots that auto-fill every field fill it, and the order is refused. */}
+            <div aria-hidden="true" style={{ position: 'absolute', left: '-10000px', top: 'auto', width: 1, height: 1, overflow: 'hidden' }}>
+              <label>Leave this field empty<input type="text" name="website" tabIndex={-1} autoComplete="off" value={honeypot} onChange={e => setHoneypot(e.target.value)} /></label>
             </div>
             <div className="form-group" style={{ marginTop: 16 }}>
               <label className="form-label">Preferred Delivery Date <span style={{ fontWeight: 400, color: 'var(--text-light)' }}>(optional)</span></label>
@@ -451,7 +514,7 @@ export default function Checkout() {
             </div>
             <div className="form-group" style={{ marginTop: 16 }}>
               <label className="form-label">Order Notes <span style={{ fontWeight: 400, color: 'var(--text-light)' }}>(optional)</span></label>
-              <textarea placeholder="Any special instructions, allergies, or requests..." value={orderNote} onChange={e => setOrderNote(e.target.value)} rows={3} style={{ resize: 'vertical', minHeight: 72 }} />
+              <textarea placeholder="Any special instructions, allergies, or requests..." maxLength={MAX_NOTE} value={orderNote} onChange={e => setOrderNote(e.target.value)} rows={3} style={{ resize: 'vertical', minHeight: 72 }} />
             </div>
           </div>
 

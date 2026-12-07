@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, query, where } from 'firebase/firestore'
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, query, where, limit } from 'firebase/firestore'
+import { invalidateCache } from '../../utils/firestoreCache.js'
 import { ref, uploadBytesResumable, getDownloadURL, deleteObject } from 'firebase/storage'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faGift, faTruck, faPencil, faTrash, faCamera, faCircleCheck, faCircleXmark, faXmark, faCookieBite, faBoxOpen } from '@fortawesome/free-solid-svg-icons'
@@ -76,8 +77,8 @@ export default function AdminOffers() {
     setLoading(true)
     try {
       const [offSnap, prodSnap] = await Promise.all([
-        getDocs(collection(db, 'offers')),
-        getDocs(query(collection(db, 'products'), where('available', '==', true))),
+        getDocs(query(collection(db, 'offers'), limit(200))),
+        getDocs(query(collection(db, 'products'), where('available', '==', true), limit(500))),
       ])
       setOffers(offSnap.docs.map(d => ({ id: d.id, ...d.data() })))
       setProducts(prodSnap.docs.map(d => ({ id: d.id, ...d.data() })))
@@ -142,9 +143,11 @@ export default function AdminOffers() {
       const data = { title: form.title.trim(), type: form.type, description: form.description.trim(), productIds: cleanProductIds, productId: cleanProductIds.length === 1 ? cleanProductIds[0] : null, giftProductIds: isBoxGift ? cleanGiftIds : null, active: form.active, imageUrl, discountPercent: form.type === 'custom' ? Number(form.discountPercent) : null, updatedAt: new Date() }
       if (editing) {
         await updateDoc(doc(db, 'offers', editing.id), data)
+        invalidateCache('offers')
         toast.success('Offer updated!')
       } else {
         await addDoc(collection(db, 'offers'), { ...data, createdAt: new Date() })
+        invalidateCache('offers')
         toast.success('Offer added!')
       }
       setModal(false); load()
@@ -154,6 +157,7 @@ export default function AdminOffers() {
 
   async function toggleActive(o) {
     await updateDoc(doc(db, 'offers', o.id), { active: !o.active })
+    invalidateCache('offers')
     toast.success(o.active ? 'Offer hidden' : 'Offer activated!')
     load()
   }
@@ -165,6 +169,7 @@ export default function AdminOffers() {
     setConfirmDelete(null)
     try {
       await deleteDoc(doc(db, 'offers', o.id))
+      invalidateCache('offers')
       if (o.imageUrl) { try { await deleteObject(ref(storage, o.imageUrl)) } catch (e) { console.warn('Image delete failed:', e) } }
       toast.success('Offer deleted')
       load()

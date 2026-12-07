@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { EmailAuthProvider, reauthenticateWithCredential, updatePassword } from 'firebase/auth'
 import SEO from '../components/SEO.jsx'
 import toast from 'react-hot-toast'
+import { normalizeEgyptPhone, isValidEgyptPhone, PHONE_ERROR } from '../utils/phone.js'
 
 function FieldError({ errors, name }) {
   if (!errors?.[name]) return null
@@ -18,8 +19,10 @@ function FieldError({ errors, name }) {
 function validate(form) {
   const errors = {}
   if (!form.name.trim())             errors.name    = 'Name is required'
-  if (!/^01\d{9}$/.test(form.phone)) errors.phone   = 'Enter a valid Egyptian phone number (01xxxxxxxxx)'
+  else if (form.name.trim().length > 80) errors.name = 'Name must be 80 characters or fewer'
+  if (!isValidEgyptPhone(form.phone)) errors.phone   = PHONE_ERROR
   if (!form.address.trim())          errors.address = 'Address is required'
+  else if (form.address.trim().length > 300) errors.address = 'Address must be 300 characters or fewer'
   return errors
 }
 
@@ -54,12 +57,15 @@ export default function Profile() {
 
   async function handleSave(e) {
     e.preventDefault()
-    const errs = validate(form)
+    const phone = normalizeEgyptPhone(form.phone)
+    const toSave = { ...form, phone }
+    if (phone !== form.phone) setForm(toSave)
+    const errs = validate(toSave)
     setErrors(errs)
     if (Object.keys(errs).length) return
     setSaving(true)
     try {
-      await updateProfile(form)
+      await updateProfile(toSave)
       toast.success('Profile updated!')
     } catch (err) {
       console.error('Profile save error:', err?.code, err?.message)

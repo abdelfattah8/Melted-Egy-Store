@@ -1,38 +1,51 @@
 // ══════════════════════════════════════════════════════
 // MELTED EGYPT — Firebase Storage Security Rules
 // Paste these in Firebase Console → Storage → Rules
+// Uses cross-service rules (firestore.get / firestore.exists). The first time you
+// publish, the console asks to grant Storage access to Firestore — accept it.
+// Tested by tests/rules.test.mjs (Firestore + Storage emulators).
 // ══════════════════════════════════════════════════════
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // ── PAYMENT / TRANSFER PROOFS ─────────────────────────────────────────
+    function isAdmin() {
+      return request.auth != null &&
+        firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('isAdmin', false) == true;
+    }
+
+    function isImageUnder5MB() {
+      return request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    // ── DEPOSIT RECEIPTS ──────────────────────────────────────────────────
     // Path: deposits/{orderId}/{fileName}
-    // Customers (including unauthenticated guests) may UPLOAD their proof image.
-    // Enforced server-side: images only, max 5 MB.
-    // READ is restricted to signed-in users — only the admin panel reads these
-    // (the customer stores the path on the order and never reads it back). Storage
-    // rules cannot query Firestore, so a true isAdmin() check isn't possible here;
-    // request.auth != null is admin-only in practice since only admins reach that UI.
+    // The checkout creates the order FIRST, then uploads the receipt (the browser
+    // re-encodes every receipt — including iPhone HEIC — to JPEG before upload).
+    // Create-only: no overwrite (update) and no delete. Allowed only when the order
+    // exists, is still pending_payment, and this exact path is the order's
+    // paymentProofPath — so each order accepts exactly one receipt file.
+    // Reading receipts is admin-only.
     match /deposits/{orderId}/{fileName} {
-      allow write: if request.resource.contentType.matches('image/.*')
-                   && request.resource.size < 5 * 1024 * 1024;
-      allow read:  if request.auth != null;
+      allow create: if resource == null          // never overwrite an existing receipt
+        && isImageUnder5MB()
+        && firestore.exists(/databases/(default)/documents/orders/$(orderId))
+        && firestore.get(/databases/(default)/documents/orders/$(orderId)).data.status == 'pending_payment'
+        && firestore.get(/databases/(default)/documents/orders/$(orderId)).data.paymentProofPath == 'deposits/' + orderId + '/' + fileName;
+      allow read: if isAdmin();
     }
 
     // ── PRODUCT IMAGES ────────────────────────────────────────────────────
-    // Public read so product images display on the storefront.
-    // Write requires authentication; only admins reach this UI in practice,
-    // and Firestore rules prevent non-admins from attaching URLs to products.
     match /products/{fileName} {
       allow read:  if true;
-      allow write: if request.auth != null;
+      allow write: if isAdmin();
     }
 
     // ── OFFER IMAGES ──────────────────────────────────────────────────────
     match /offers/{fileName} {
       allow read:  if true;
-      allow write: if request.auth != null;
+      allow write: if isAdmin();
     }
 
     // Default: deny everything not matched above

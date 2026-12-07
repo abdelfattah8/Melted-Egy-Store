@@ -17,6 +17,7 @@ import meltedSlogan from '../assets/brand/melted-slogan-hero.png'
 import packaging1 from '../assets/brand/packaging-1.jpg'
 import packaging2 from '../assets/brand/packaging-2.jpg'
 import { collection, getDocs, query, where, limit } from 'firebase/firestore'
+import { getActiveOffers } from '../utils/firestoreCache.js'
 import { db } from '../firebase/config.jsx'
 import { offerRequiresSelection } from '../utils/offerUtils.js'
 import ProductCard from '../components/ProductCard.jsx'
@@ -122,11 +123,11 @@ export default function Home() {
         const [featSnap, newSnap, offerSnap] = await Promise.all([
           getDocs(query(collection(db, 'products'), where('available', '==', true), limit(4))),
           getDocs(query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(4))),
-          getDocs(query(collection(db, 'offers'), where('active', '==', true))),
+          getActiveOffers(),
         ])
         setFeatured(featSnap.docs.map(d => ({ id: d.id, ...d.data() })))
         setNewItems(newSnap.docs.map(d => ({ id: d.id, ...d.data() })))
-        setOffers(offerSnap.docs.map(d => ({ id: d.id, ...d.data() })))
+        setOffers(offerSnap)
       } catch (err) { console.error('Home data load failed:', err) }
       setLoading(false)
     }

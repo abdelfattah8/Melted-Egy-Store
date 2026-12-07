@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, query, where, serverTimestamp } from 'firebase/firestore'
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, query, where, serverTimestamp, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faTag, faPlus, faTrash, faCircleCheck, faCircleXmark, faXmark, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../../firebase/config.jsx'
@@ -32,7 +32,7 @@ export default function AdminPromoCodes() {
   async function load() {
     setLoading(true)
     try {
-      const snap = await getDocs(collection(db, 'promoCodes'))
+      const snap = await getDocs(query(collection(db, 'promoCodes'), limit(500)))
       setCodes(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0)))
     } catch (err) { console.error(err) }
     setLoading(false)

@@ -16,6 +16,9 @@ import { loadCatalog, orderProduct, freshPromo, effectivePrice } from './fixture
 
 const deposit = total => Math.round(total / 2)
 
+// Signed-in customers may place one order per minute (Firestore rules + client cooldown).
+const waitForOrderCooldown = page => page.waitForTimeout(61_000)
+
 /** Checks the 50% deposit section + summary rows for the given total. */
 async function expectDepositBreakdown(page, total, remainingLabel) {
   const dep = deposit(total)
@@ -88,6 +91,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
 
   // ── ORDER B: promo reuse rejected (when promo exists), then InstaPay remaining ─
   await test.step('ORDER B: promo second use rejected, deposit + InstaPay remaining', async () => {
+    await waitForOrderCooldown(page)
     await page.goto('/shop')
     await expect(page.locator('.product-card').first()).toBeVisible({ timeout: 20_000 })
     await addBite(page, product.name, 1)
@@ -117,6 +121,7 @@ test('promo code + 50% deposit with all three remaining-payment methods', async 
 
   // ── ORDER C: wallet remaining ───────────────────────────────────────────────
   await test.step('ORDER C: deposit + wallet remaining', async () => {
+    await waitForOrderCooldown(page)
     await page.goto('/shop')
     await expect(page.locator('.product-card').first()).toBeVisible({ timeout: 20_000 })
     await addBite(page, product.name, 3)

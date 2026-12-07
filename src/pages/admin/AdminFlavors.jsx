@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from 'firebase/firestore'
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, query, limit } from 'firebase/firestore'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faIceCream, faPlus, faPencil, faTrash, faCircleCheck, faCircleXmark, faXmark, faTriangleExclamation } from '@fortawesome/free-solid-svg-icons'
+import { invalidateCache } from '../../utils/firestoreCache.js'
 import { db } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
@@ -28,7 +29,7 @@ export default function AdminFlavors() {
   async function load() {
     setLoading(true)
     try {
-      const snap = await getDocs(collection(db, 'flavors'))
+      const snap = await getDocs(query(collection(db, 'flavors'), limit(500)))
       setFlavors(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.name || '').localeCompare(b.name || '')))
     } catch (err) { console.error('Flavors load failed:', err); toast.error('Failed to load flavors') }
     setLoading(false)
@@ -54,9 +55,11 @@ export default function AdminFlavors() {
     try {
       if (editing) {
         await updateDoc(doc(db, 'flavors', editing.id), { name, active: form.active })
+        invalidateCache('collection/flavors')
         toast.success(`Flavor "${name}" updated`)
       } else {
         await addDoc(collection(db, 'flavors'), { name, active: form.active, createdAt: serverTimestamp() })
+        invalidateCache('collection/flavors')
         toast.success(`Flavor "${name}" added`)
       }
       closeModal()
@@ -68,6 +71,7 @@ export default function AdminFlavors() {
   async function toggleActive(f) {
     try {
       await updateDoc(doc(db, 'flavors', f.id), { active: f.active === false })
+      invalidateCache('collection/flavors')
       setFlavors(prev => prev.map(x => x.id === f.id ? { ...x, active: x.active === false } : x))
       toast.success(`"${f.name}" ${f.active !== false ? 'deactivated' : 'activated'}`)
     } catch (err) { console.error(err); toast.error('Failed to update') }
@@ -76,6 +80,7 @@ export default function AdminFlavors() {
   async function handleDelete(f) {
     try {
       await deleteDoc(doc(db, 'flavors', f.id))
+      invalidateCache('collection/flavors')
       setFlavors(prev => prev.filter(x => x.id !== f.id))
       toast.success(`Flavor "${f.name}" deleted`)
     } catch (err) { console.error(err); toast.error('Failed to delete') }

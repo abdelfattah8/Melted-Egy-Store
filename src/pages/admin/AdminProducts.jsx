@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch } from 'firebase/firestore'
+import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch, query, limit } from 'firebase/firestore'
 import { ref, uploadBytesResumable, getDownloadURL, deleteObject } from 'firebase/storage'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faPencil, faTag, faTrash, faCamera, faCircleCheck, faCircleXmark, faWandMagicSparkles, faTriangleExclamation, faXmark, faCookieBite, faLayerGroup, faCakeCandles, faMugHot, faUtensils, faBoxOpen, faIceCream, faJarWheat, faArrowUp, faArrowDown } from '@fortawesome/free-solid-svg-icons'
@@ -88,7 +88,7 @@ export default function AdminProducts() {
   async function load() {
     setLoading(true)
     try {
-      const snap = await getDocs(collection(db, 'products'))
+      const snap = await getDocs(query(collection(db, 'products'), limit(500)))
       // Same ordering the shop shows — the table IS the display order
       setProducts(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort(byDisplayOrder))
     } catch (err) { console.error('Products load failed:', err); toast.error('Failed to load products') }
@@ -99,8 +99,8 @@ export default function AdminProducts() {
   async function loadCatalog() {
     try {
       const [fSnap, eSnap] = await Promise.all([
-        getDocs(collection(db, 'flavors')),
-        getDocs(collection(db, 'extras')),
+        getDocs(query(collection(db, 'flavors'), limit(500))),
+        getDocs(query(collection(db, 'extras'), limit(500))),
       ])
       const byName = (a, b) => (a.name || '').localeCompare(b.name || '')
       setAllFlavors(fSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort(byName))

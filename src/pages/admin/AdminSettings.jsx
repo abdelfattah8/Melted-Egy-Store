@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { doc, getDoc, setDoc } from 'firebase/firestore'
+import { invalidateCache } from '../../utils/firestoreCache.js'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faClipboardList, faMoneyBill, faCreditCard, faComment } from '@fortawesome/free-solid-svg-icons'
 import { db } from '../../firebase/config.jsx'
@@ -29,6 +30,7 @@ export default function AdminSettings() {
     setSaving(true)
     try {
       await setDoc(doc(db, 'settings', 'main'), { ...form, deliveryFee: Number(form.deliveryFee) }, { merge: true })
+      invalidateCache('settings')
       toast.success('Settings saved!')
     } catch { toast.error('Failed to save') }
     setSaving(false)

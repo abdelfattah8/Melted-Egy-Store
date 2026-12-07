@@ -1,0 +1,353 @@
+// Security-rules tests for firestore.rules + storage.rules, run against the LOCAL
+// Firebase emulators only (project id "demo-melted" — the demo- prefix guarantees
+// nothing ever touches a real Firebase project).
+//
+// Run:  npm run test:rules
+// Needs: Java 21+ and firebase-tools (`npm i -g firebase-tools`) on your PATH.
+//
+// Every order below is built the same way src/pages/Checkout.jsx builds it, inside a
+// transaction that also decrements stock, redeems the promo and stamps lastOrderAt.
+
+import { test, before, after, beforeEach } from 'node:test'
+import { readFileSync } from 'node:fs'
+import {
+  initializeTestEnvironment, assertSucceeds, assertFails,
+} from '@firebase/rules-unit-testing'
+import {
+  doc, setDoc, getDoc, updateDoc, deleteDoc, runTransaction, serverTimestamp,
+  arrayUnion, Timestamp, collection, getDocs,
+} from 'firebase/firestore'
+import { ref, uploadBytes, getBytes } from 'firebase/storage'
+
+let env
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9])
+let seq = 0
+const newId = () => `order${Date.now()}${++seq}`
+
+before(async () => {
+  env = await initializeTestEnvironment({
+    projectId: 'demo-melted',
+    firestore: { rules: readFileSync('firestore.rules', 'utf8') },
+    storage:   { rules: readFileSync('storage.rules', 'utf8') },
+  })
+})
+after(async () => { await env?.cleanup() })
+
+beforeEach(async () => {
+  await env.clearFirestore()
+  await env.clearStorage()
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore()
+    await setDoc(doc(db, 'users/admin'), { name: 'Admin', email: 'admin@x.com', isAdmin: true })
+    await setDoc(doc(db, 'users/alice'), { name: 'Alice', phone: '01012345678', email: 'alice@x.com', address: 'Cairo', city: 'cairo', isAdmin: false, wishlistLegacy: ['old-field'] })
+    await setDoc(doc(db, 'users/bob'),   { name: 'Bob', phone: '01112345678', email: 'bob@x.com', address: 'Giza', city: 'giza', isAdmin: false })
+    await setDoc(doc(db, 'products/p1'),   { name: 'Cookie', price: 100, stock: 10, available: true, category: 'cookies' })
+    await setDoc(doc(db, 'products/p2'),   { name: 'Brownie', price: 50, available: true, category: 'brownies' })
+    await setDoc(doc(db, 'products/box1'), { name: 'Cookie Box', price: 300, type: 'box', available: true, category: 'cookies' })
+    await setDoc(doc(db, 'products/bite1'),{ name: 'Mini Bites', price: 120, type: 'bite', pieceCount: 6, available: true, category: 'cookies' })
+    await setDoc(doc(db, 'offers/off1'),   { title: 'Free Delivery', type: 'free_delivery', active: true })
+    await setDoc(doc(db, 'offers/offOld'), { title: 'Expired', type: 'custom', active: false })
+    await setDoc(doc(db, 'promoCodes/promo1'), { code: 'SAVE10', active: true, discountPercent: 10, usedBy: ['someone@x.com'] })
+    await setDoc(doc(db, 'promoCodes/promoOff'), { code: 'OLD', active: false, discountPercent: 50, usedBy: [] })
+    await setDoc(doc(db, 'settings/main'), { transferNumber: '01000000000' })
+  })
+})
+
+const guestDb = () => env.unauthenticatedContext().firestore()
+const userDb  = uid => env.authenticatedContext(uid).firestore()
+const adminDb = () => env.authenticatedContext('admin').firestore()
+
+const plainLine = (qty = 2) => ({ id: 'p1', name: 'Cookie', price: 100, quantity: qty, category: 'cookies' })
+
+/** Builds an order exactly like Checkout.jsx does. */
+function makeOrder(orderId, { uid = null, items = [plainLine()], discount = 0, deliveryFee = 85, offer = null, promo = null, email = 'guest@x.com', stockClaims = { p1: 2 }, ...overrides } = {}) {
+  const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0)
+  const total    = Math.max(0, subtotal - discount) + deliveryFee
+  const deposit  = Math.round(total / 2)
+  return {
+    userId: uid, isGuest: !uid,
+    userInfo: { name: 'Test Customer', phone: '01030644972', email, address: '12 Street, Nasr City', city: 'cairo' },
+    items, subtotal, deliveryFee, total,
+    appliedOffer: offer, appliedPromo: promo,
+    discountAmount: discount, paymentMethod: 'cash',
+    requiresDeposit: true, depositAmount: deposit, remainingAmount: total - deposit, depositStatus: 'submitted',
+    paymentProofPath: `deposits/${orderId}/proof_1765100000000.jpg`,
+    orderNote: null, deliveryDate: null, status: 'pending_payment', createdAt: serverTimestamp(),
+    stockClaims,
+    ...overrides,
+  }
+}
+
+/** The checkout transaction: order + stock decrements + promo redemption + rate-limit stamp. */
+function placeOrder(db, orderId, data, { stock = { p1: 8 }, promoId = null, uid = null } = {}) {
+  return runTransaction(db, async txn => {
+    txn.set(doc(db, 'orders', orderId), data)
+    for (const [id, newStock] of Object.entries(stock)) {
+      txn.update(doc(db, 'products', id), { stock: newStock, lastOrderId: orderId })
+    }
+    if (promoId) txn.update(doc(db, 'promoCodes', promoId), { usedBy: arrayUnion(data.userInfo.email), lastOrderId: orderId })
+    if (uid) txn.set(doc(db, 'users', uid), { lastOrderAt: serverTimestamp() }, { merge: true })
+  })
+}
+
+const upload = (ctx, path, contentType = 'image/jpeg', bytes = JPEG) =>
+  uploadBytes(ref(ctx.storage(), path), bytes, { contentType })
+
+// ════════════════════════ ALLOWED: real orders ════════════════════════
+
+test('guest order: order + stock decrement + receipt upload succeed', async () => {
+  const id = newId()
+  const data = makeOrder(id)
+  await assertSucceeds(placeOrder(guestDb(), id, data))
+  await assertSucceeds(upload(env.unauthenticatedContext(), data.paymentProofPath))
+})
+
+test('logged-in order (bite + flavor + extras + note + delivery date, wallet) succeeds and customer can read it', async () => {
+  const id = newId()
+  const bite = {
+    id: 'bite1', name: 'Mini Bites', price: 135, basePrice: 120, quantity: 1, category: 'cookies',
+    type: 'bite', pieceCount: 6, flavor: { id: 'f1', name: 'Nutella' }, extras: [{ id: 'x1', name: 'Sauce', price: 15 }],
+  }
+  const data = makeOrder(id, {
+    uid: 'alice', email: 'alice@x.com', items: [plainLine(), bite], stockClaims: { p1: 2 },
+    paymentMethod: 'wallet', orderNote: 'Ring the bell please', deliveryDate: '2026-12-12',
+  })
+  await assertSucceeds(placeOrder(userDb('alice'), id, data, { uid: 'alice' }))
+  await assertSucceeds(upload(env.authenticatedContext('alice'), data.paymentProofPath))
+  await assertSucceeds(getDoc(doc(userDb('alice'), 'orders', id)))
+})
+
+test('box order with chosen flavors succeeds', async () => {
+  const id = newId()
+  const box = { id: 'box1', name: 'Cookie Box', price: 300, quantity: 1, category: 'cookies', type: 'box',
+    boxChoices: [{ id: 'p1', name: 'Cookie', quantity: 4, imageUrl: '' }, { id: 'p2', name: 'Brownie', quantity: 2, imageUrl: '' }] }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items: [box], stockClaims: {} }), { stock: {} }))
+})
+
+test('offer order (free delivery) succeeds', async () => {
+  const id = newId()
+  const offer = { id: 'off1', title: 'Free Delivery', type: 'free_delivery', discountAmount: 0, giftItem: null }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { offer, deliveryFee: 0 })))
+})
+
+test('promo order succeeds and appends exactly the order email to usedBy', async () => {
+  const id = newId()
+  const promo = { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: 20 }
+  const data = makeOrder(id, { promo, discount: 20, email: 'new@x.com' })
+  await assertSucceeds(placeOrder(guestDb(), id, data, { promoId: 'promo1' }))
+  let snap
+  await env.withSecurityRulesDisabled(async ctx => { snap = await getDoc(doc(ctx.firestore(), 'promoCodes/promo1')) })
+  if (JSON.stringify(snap.data().usedBy) !== JSON.stringify(['someone@x.com', 'new@x.com'])) throw new Error('usedBy wrong')
+})
+
+test('20-line order (the maximum) succeeds even in the heaviest case: logged-in + promo + stock + full bite lines', async () => {
+  const id = newId()
+  const items = Array.from({ length: 20 }, (_, n) => ({ id: 'p2', name: `Brownie bites ${n}`, price: 65, basePrice: 50, quantity: 2, category: 'brownies',
+    type: 'bite', pieceCount: 6, flavor: { id: 'f1', name: 'Nutella' }, extras: [{ id: 'x1', name: 'Sauce', price: 15 }] }))
+  items[0] = plainLine()
+  const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0)
+  const discount = Math.round(subtotal * 10 / 100)
+  const promo = { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: discount }
+  const data = makeOrder(id, { uid: 'alice', email: 'alice@x.com', items, promo, discount })
+  await assertSucceeds(placeOrder(userDb('alice'), id, data, { uid: 'alice', promoId: 'promo1' }))
+})
+
+test('20 box lines with 12 chosen flavors each (logged-in + promo) succeeds', async () => {
+  const id = newId()
+  const choices = Array.from({ length: 12 }, (_, k) => ({ id: 'flv' + k, name: 'Flavor ' + k, quantity: 1, imageUrl: 'https://firebasestorage.googleapis.com/v0/b/x/o/products%2Fflavor_' + k + '.jpg?alt=media' }))
+  const items = Array.from({ length: 20 }, (_, k) => ({ id: 'box1', name: 'Cookie Box ' + k, price: 300, quantity: 1, category: 'cookies', type: 'box', boxChoices: choices }))
+  const subtotal = 20 * 300, discount = Math.round(subtotal * 10 / 100)
+  const promo = { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: discount }
+  await assertSucceeds(placeOrder(userDb('alice'), id, makeOrder(id, { uid: 'alice', email: 'alice@x.com', items, promo, discount, stockClaims: {} }), { stock: {}, uid: 'alice', promoId: 'promo1' }))
+})
+
+test('promo code already used by 3,000 customers can still be redeemed', async () => {
+  await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'promoCodes/promo1'),
+    { usedBy: Array.from({ length: 3000 }, (_, k) => `customer${k}@example.com`) }))
+  const id = newId()
+  const promo = { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: 20 }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { promo, discount: 20, email: 'late@x.com' }), { promoId: 'promo1' }))
+})
+
+test('20-line offer order succeeds', async () => {
+  const id = newId()
+  const items = Array.from({ length: 20 }, (_, n) => ({ id: 'p2', name: `Brownie ${n}`, price: 50, quantity: 1, category: 'brownies' }))
+  const offer = { id: 'off1', title: 'Free Delivery', type: 'free_delivery', discountAmount: 0, giftItem: null }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items, offer, deliveryFee: 0, stockClaims: {} }), { stock: {} }))
+})
+
+test('logged-in user can order again after 60 s', async () => {
+  await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'users/alice'),
+    { lastOrderAt: Timestamp.fromMillis(Date.now() - 120_000) }))
+  const id = newId()
+  await assertSucceeds(placeOrder(userDb('alice'), id, makeOrder(id, { uid: 'alice', email: 'alice@x.com' }), { uid: 'alice' }))
+})
+
+// ════════════════════════ ALLOWED: users & admin ════════════════════════
+
+test('register creates own user doc with isAdmin:false; profile update works (legacy fields kept)', async () => {
+  const db = userDb('carol')
+  await assertSucceeds(setDoc(doc(db, 'users/carol'), { name: 'Carol', phone: '01098765432', email: 'carol@x.com', address: 'Maadi', city: 'cairo', isAdmin: false, createdAt: new Date() }))
+  await assertSucceeds(updateDoc(doc(userDb('alice'), 'users/alice'), { name: 'Alice B', phone: '01111111111', address: 'New address', city: 'giza' }))
+})
+
+test('admin can do everything', async () => {
+  const id = newId()
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id)))
+  await assertSucceeds(upload(env.unauthenticatedContext(), `deposits/${id}/proof_1765100000000.jpg`))
+  const a = adminDb()
+  await assertSucceeds(getDocs(collection(a, 'orders')))
+  await assertSucceeds(updateDoc(doc(a, 'orders', id), { status: 'confirmed', depositStatus: 'approved' }))
+  await assertSucceeds(updateDoc(doc(a, 'orders', id), { deliverySchedule: { date: '2026-12-10', from: '09:00', to: '13:00', updatedAt: serverTimestamp() } }))
+  await assertSucceeds(updateDoc(doc(a, 'orders', id), { deliverySchedule: null }))
+  await assertSucceeds(setDoc(doc(a, 'products/new'), { name: 'New', price: 10, available: true }))
+  await assertSucceeds(updateDoc(doc(a, 'products/p1'), { stock: 0, price: 120 }))
+  await assertSucceeds(updateDoc(doc(a, 'promoCodes/promo1'), { active: false, usedBy: [] }))
+  await assertSucceeds(setDoc(doc(a, 'settings/main'), { transferNumber: '01200000000' }, { merge: true }))
+  await assertSucceeds(setDoc(doc(a, 'offers/o2'), { title: 'X', active: true }))
+  await assertSucceeds(getDoc(doc(a, 'users/alice')))
+  await assertSucceeds(deleteDoc(doc(a, 'orders', id)))
+  const admin = env.authenticatedContext('admin')
+  await assertSucceeds(getBytes(ref(admin.storage(), `deposits/${id}/proof_1765100000000.jpg`)))
+  await assertSucceeds(upload(admin, 'products/123_cookie.jpg'))
+  await assertSucceeds(upload(admin, 'offers/123_banner.png', 'image/png'))
+})
+
+// ════════════════════════ BLOCKED: attacks ════════════════════════
+
+test('ATTACK: self-made admin (create with isAdmin:true, or flip it later)', async () => {
+  await assertFails(setDoc(doc(userDb('mallory'), 'users/mallory'), { name: 'M', email: 'm@x.com', isAdmin: true }))
+  await assertFails(updateDoc(doc(userDb('alice'), 'users/alice'), { isAdmin: true }))
+  await assertFails(setDoc(doc(userDb('mallory'), 'users/alice'), { name: 'x' }))         // someone else's doc
+  await assertFails(updateDoc(doc(userDb('alice'), 'users/alice'), { name: 'x'.repeat(81) }))
+  await assertFails(updateDoc(doc(userDb('alice'), 'users/alice'), { email: 'other@x.com' }))
+})
+
+test('ATTACK: stock set to 0 without an order', async () => {
+  await assertFails(updateDoc(doc(guestDb(), 'products/p1'), { stock: 0 }))
+  await assertFails(updateDoc(doc(guestDb(), 'products/p1'), { stock: 0, lastOrderId: 'doesNotExist' }))
+})
+
+test('ATTACK: stock decrement re-using an existing order / more than claimed / other fields', async () => {
+  const id = newId()
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id)))   // p1: 10 → 8
+  await assertFails(updateDoc(doc(guestDb(), 'products/p1'), { stock: 0, lastOrderId: id }))  // replay old order
+  const id2 = newId()
+  await assertFails(placeOrder(guestDb(), id2, makeOrder(id2), { stock: { p1: 0 } }))          // claims 2, takes 8
+  const id3 = newId()
+  const g = guestDb()
+  await assertFails(runTransaction(g, async txn => {
+    txn.set(doc(g, 'orders', id3), makeOrder(id3))
+    txn.update(doc(g, 'products/p1'), { stock: 6, lastOrderId: id3, price: 1 })         // sneaks a price change
+  }))
+})
+
+test('ATTACK: order created as confirmed / delivered / without deposit', async () => {
+  for (const overrides of [{ status: 'confirmed' }, { status: 'delivered' }, { requiresDeposit: false }, { depositStatus: 'approved' }]) {
+    const id = newId()
+    await assertFails(placeOrder(guestDb(), id, makeOrder(id, overrides)))
+  }
+})
+
+test('ATTACK: fields too long, unknown fields, bad phone, bad items', async () => {
+  const cases = [
+    o => ({ userInfo: { ...o.userInfo, name: 'x'.repeat(81) } }),
+    o => ({ userInfo: { ...o.userInfo, address: 'x'.repeat(301) } }),
+    o => ({ userInfo: { ...o.userInfo, phone: '+20 10 3064 4972' } }),         // must be normalised client-side
+    () => ({ orderNote: 'x'.repeat(501) }),
+    () => ({ isVip: true }),                                                    // unknown field
+    () => ({ items: [] }),
+    () => ({ items: [plainLine(0)] }),
+    () => ({ items: [plainLine(101)] }),
+    () => ({ items: [{ ...plainLine(), quantity: 1.5 }] }),                     // not a whole number
+    () => ({ items: [{ ...plainLine(), quantity: -1 }] }),
+    () => ({ items: [{ ...plainLine(), quantity: '2' }] }),                     // string
+    () => ({ items: Array.from({ length: 21 }, () => plainLine(1)) }),         // > 20 lines
+    () => ({ paymentProofPath: 'deposits/someoneElse/proof_1.jpg' }),
+    () => ({ paymentMethod: 'visa' }),
+  ]
+  for (const [n, mk] of cases.entries()) {
+    const id = newId()
+    const base = makeOrder(id)
+    try { await assertFails(placeOrder(guestDb(), id, { ...base, ...mk(base) }, { stock: {} })) }
+    catch (e) { throw new Error(`case #${n} (${mk.toString().slice(0, 80)}) was allowed`) }
+  }
+})
+
+test('ATTACK: fake total / fake deposit / fake promo discount / dead offer', async () => {
+  let id = newId()
+  await assertFails(placeOrder(guestDb(), id, { ...makeOrder(id), total: 1 }))                    // total ≠ subtotal − discount + delivery
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, { ...makeOrder(id), depositAmount: 1, remainingAmount: 284 }))
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { discount: 150, promo: { id: 'promo1', code: 'SAVE10', discountPercent: 75, discountAmount: 150 } }), { promoId: 'promo1' }))
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { discount: 100, promo: { id: 'promoOff', code: 'OLD', discountPercent: 50, discountAmount: 100 } }), { promoId: 'promoOff' }))
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { discount: 200, offer: { id: 'offOld', title: 'Expired', type: 'custom', discountAmount: 200, giftItem: null } })))
+})
+
+test('ATTACK: createdAt not server time; spoofed userId', async () => {
+  let id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { createdAt: Timestamp.fromMillis(0) })))
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { uid: 'alice' })))                         // guest pretends to be alice
+  id = newId()
+  await assertFails(placeOrder(userDb('bob'), id, makeOrder(id, { uid: 'alice' }), { uid: 'bob' }))     // bob writes as alice
+})
+
+test('ATTACK: second order within 60 s by the same logged-in user', async () => {
+  const id1 = newId()
+  await assertSucceeds(placeOrder(userDb('alice'), id1, makeOrder(id1, { uid: 'alice', email: 'alice@x.com' }), { uid: 'alice' }))
+  const id2 = newId()
+  await assertFails(placeOrder(userDb('alice'), id2, makeOrder(id2, { uid: 'alice', email: 'alice@x.com', stockClaims: { p1: 2 } }), { stock: { p1: 6 }, uid: 'alice' }))
+  await assertFails(updateDoc(doc(userDb('alice'), 'users/alice'), { lastOrderAt: Timestamp.fromMillis(0) }))  // can't rewind the clock
+})
+
+test('ATTACK: promo usedBy tampering', async () => {
+  await assertFails(updateDoc(doc(guestDb(), 'promoCodes/promo1'), { usedBy: arrayUnion('x@x.com') }))   // no order
+  await assertFails(updateDoc(doc(guestDb(), 'promoCodes/promo1'), { usedBy: [] }))                       // wipe list
+  await assertFails(updateDoc(doc(guestDb(), 'promoCodes/promo1'), { active: true, discountPercent: 90 }))
+  // email already used
+  let id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { email: 'someone@x.com', discount: 20, promo: { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: 20 } }), { promoId: 'promo1' }))
+  // order without promo tries to add an email
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, makeOrder(id, { email: 'free@x.com' }), { promoId: 'promo1' }))
+})
+
+test('ATTACK: overwriting a receipt, uploading for missing / confirmed orders, wrong type, reading receipts', async () => {
+  const id = newId()
+  const data = makeOrder(id)
+  await assertSucceeds(placeOrder(guestDb(), id, data))
+  const guest = env.unauthenticatedContext()
+  await assertSucceeds(upload(guest, data.paymentProofPath))
+  await assertFails(upload(guest, data.paymentProofPath))                                  // overwrite
+  await assertFails(upload(guest, `deposits/${id}/proof_999.jpg`))                         // second file
+  await assertFails(upload(guest, 'deposits/noSuchOrder/proof_1.jpg'))                     // no order
+  await assertFails(upload(env.authenticatedContext('bob'), data.paymentProofPath))
+  await assertFails(getBytes(ref(env.authenticatedContext('bob').storage(), data.paymentProofPath)))  // non-admin read
+  await assertFails(getBytes(ref(guest.storage(), data.paymentProofPath)))
+
+  const id2 = newId()
+  const data2 = makeOrder(id2, { stockClaims: {} })
+  await assertSucceeds(placeOrder(guestDb(), id2, data2, { stock: {} }))
+  await assertFails(upload(guest, data2.paymentProofPath, 'application/pdf'))             // not an image
+  await assertFails(upload(guest, data2.paymentProofPath, 'image/jpeg', new Uint8Array(5 * 1024 * 1024 + 1)))
+  await updateDoc(doc(adminDb(), 'orders', id2), { status: 'confirmed' })
+  await assertFails(upload(guest, data2.paymentProofPath))                                 // no longer pending
+})
+
+test('ATTACK: non-admin editing / deleting / reading orders; non-admin image uploads', async () => {
+  const id = newId()
+  await assertSucceeds(placeOrder(userDb('alice'), id, makeOrder(id, { uid: 'alice', email: 'alice@x.com' }), { uid: 'alice' }))
+  await assertFails(updateDoc(doc(userDb('alice'), 'orders', id), { status: 'confirmed' }))    // owner
+  await assertFails(updateDoc(doc(userDb('alice'), 'orders', id), { total: 1 }))
+  await assertFails(deleteDoc(doc(userDb('alice'), 'orders', id)))
+  await assertFails(updateDoc(doc(guestDb(), 'orders', id), { status: 'delivered' }))
+  await assertFails(getDoc(doc(userDb('bob'), 'orders', id)))                                  // someone else's order
+  await assertFails(getDocs(collection(userDb('bob'), 'orders')))
+  await assertFails(upload(env.authenticatedContext('bob'), 'products/evil.jpg'))
+  await assertFails(upload(env.unauthenticatedContext(), 'offers/evil.jpg'))
+  await assertFails(setDoc(doc(userDb('bob'), 'settings/main'), { transferNumber: '0100' }))
+})
