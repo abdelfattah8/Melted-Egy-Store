@@ -3,7 +3,7 @@
 // nothing ever touches a real Firebase project).
 //
 // Run:  npm run test:rules
-// Needs: Java 21+ and firebase-tools (`npm i -g firebase-tools`) on your PATH.
+// Needs: Java 25+ and firebase-tools (`npm i -g firebase-tools`) on your PATH.
 //
 // Every order below is built the same way src/pages/Checkout.jsx builds it, inside a
 // transaction that also decrements stock, redeems the promo and stamps lastOrderAt.
@@ -17,7 +17,7 @@ import {
   doc, setDoc, getDoc, updateDoc, deleteDoc, runTransaction, serverTimestamp,
   arrayUnion, Timestamp, collection, getDocs,
 } from 'firebase/firestore'
-import { ref, uploadBytes, getBytes } from 'firebase/storage'
+import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage'
 
 let env
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9])
@@ -86,9 +86,10 @@ function makeOrder(orderId, { uid = null, items = [plainLine()], discount = 0, o
 }
 
 /** The checkout transaction: order + stock decrements + promo redemption + rate-limit stamp. */
-function placeOrder(db, orderId, data, { stock = { p1: 8 }, promoId = null, uid = null } = {}) {
+function placeOrder(db, orderId, data, { stock = { p1: 8 }, promoId = null, uid = null, check = !!data.packageLines } = {}) {
   return runTransaction(db, async txn => {
     txn.set(doc(db, 'orders', orderId), data)
+    if (check) txn.set(doc(db, 'orders', orderId, 'checks', 'packages'), {})   // package orders only
     for (const [id, newStock] of Object.entries(stock)) {
       txn.update(doc(db, 'products', id), { stock: newStock, lastOrderId: orderId })
     }
@@ -251,7 +252,138 @@ test('box product with allowedProductIds: admin saves it, and an order for that 
   await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items: [box], stockClaims: {} }), { stock: {} }))
 })
 
+// ── Catering packages ──
+
+const TOPPINGS = ['cherry', 'pecan', 'blueberry', 'pistachio', 'strawberry', 'lotus', 'nutella', 'mango']
+const PACKAGES = [
+  { id: 'a', label: '10 cups', quantity: 10, price: 950 },  { id: 'b', label: '20 cups', quantity: 20, price: 1850 },
+  { id: 'c', label: '30 cups', quantity: 30, price: 2700 }, { id: 'd', label: '40 cups', quantity: 40, price: 3500 },
+]
+const cairoDay = n => new Date(Date.now() + 2 * 3600e3 + n * 86400e3).toISOString().slice(0, 10)
+
+/** Writes a catering category + packaged products with the rules off. */
+async function seedCatering(category = {}, product = {}, count = 1) {
+  await env.withSecurityRulesDisabled(async ctx => {
+    for (let k = 0; k < count; k++) {
+      await setDoc(doc(ctx.firestore(), `categories/catering${k || ''}`), {
+        ...cat(`catering${k || ''}`), pricingMode: 'packages', flavorLabel: 'Topping', minPerFlavor: 10, leadTimeDays: 3, orderMode: 'cart', displayStyle: 'menu', ...category })
+      await setDoc(doc(ctx.firestore(), `products/mini${k || ''}`), {
+        name: 'Mini Cheesecake', price: 950, available: true, category: `catering${k || ''}`, packages: PACKAGES, flavorIds: TOPPINGS, ...product })
+    }
+  })
+}
+const packageLine = (index = 1, split = [['cherry', 10], ['lotus', 10]], over = {}) => ({
+  id: 'mini', name: 'Mini Cheesecake', price: PACKAGES[index].price, quantity: 1, category: 'catering', type: 'package',
+  package: { id: PACKAGES[index].id, label: PACKAGES[index].label, quantity: PACKAGES[index].quantity, index }, flavorLabel: 'Topping', split: Object.fromEntries(split), flavorNames: Object.fromEntries(split.map(([id]) => [id, id])), ...over })
+const packageOrder = (id, lines, over = {}) =>
+  makeOrder(id, { items: lines, stockClaims: {}, deliveryDate: cairoDay(3), packageLines: lines.filter(l => l.type === 'package').length, ...over })
+const placePackages = (lines, over) => { const id = newId(); return placeOrder(guestDb(), id, packageOrder(id, lines, over), { stock: {} }) }
+
+test('package order: 20 cups split 10 + 10, or all one topping, with normal items in the same order', async () => {
+  await seedCatering()
+  await assertSucceeds(placePackages([packageLine()]))
+  await assertSucceeds(placePackages([packageLine(1, [['cherry', 20]])]))
+  await assertSucceeds(placePackages([packageLine(3, [['cherry', 15], ['lotus', 25]], { quantity: 2 }), { ...plainLine(1), id: 'p2' }]))
+})
+
+test('package order without flavors, and without a notice period, succeeds', async () => {
+  await seedCatering({ leadTimeDays: null, minPerFlavor: null }, { flavorIds: [] })
+  await assertSucceeds(placePackages([packageLine(0, [])], { deliveryDate: null }))
+})
+
+test('package order: heaviest case (3 package lines, 12 toppings, 17 other items, logged-in + promo) succeeds', async () => {
+  await seedCatering({}, {}, 3)
+  const id = newId()
+  const split = TOPPINGS.slice(0, 4).map(t => [t, 10])
+  const lines = [0, 1, 2].map(k => packageLine(3, split, { id: `mini${k || ''}`, category: `catering${k || ''}` }))
+  const items = [...lines, ...Array(17).fill({ ...plainLine(1), id: 'p2' })]
+  const sub = items.reduce((s, i) => s + i.price * i.quantity, 0)
+  const promo = { id: 'promo1', code: 'SAVE10', discountPercent: 10, discountAmount: Math.round(sub / 10) }
+  await assertSucceeds(placeOrder(userDb('alice'), id,
+    packageOrder(id, items, { uid: 'alice', email: 'alice@x.com', promo, discount: promo.discountAmount }), { stock: {}, promoId: 'promo1', uid: 'alice' }))
+})
+
 // ════════════════════════ BLOCKED: attacks ════════════════════════
+
+test('packages ATTACK: wrong price, size, package, split or topping', async () => {
+  await seedCatering()
+  const bad = {
+    'cheaper price':             [packageLine(1, undefined, { price: 1 })],
+    'price of another package':  [packageLine(1, undefined, { price: 950 })],
+    'package does not exist':    [packageLine(1, undefined, { package: { id: 'z', label: '20 cups', quantity: 20, index: 9 } })],
+    'more cups than the package':[packageLine(0, [['cherry', 20]], { package: { id: 'a', label: '10 cups', quantity: 20, index: 0 } })],
+    'fake label':                [packageLine(0, [['cherry', 10]], { package: { id: 'a', label: '40 cups', quantity: 10, index: 0 } })],
+    'split too small':           [packageLine(1, [['cherry', 10]])],
+    'split too big':             [packageLine(1, [['cherry', 10], ['lotus', 20]])],
+    '15 + 5 (minimum is 10)':    [packageLine(1, [['cherry', 15], ['lotus', 5]])],
+    'fractions':                 [packageLine(1, [['cherry', 10.5], ['lotus', 9.5]])],
+    'negative part':             [packageLine(1, [['cherry', 30], ['lotus', -10]])],
+    'topping not offered':       [packageLine(1, [['cherry', 10], ['gold', 10]])],
+    'no topping chosen':         [packageLine(1, [])],
+    'second line is wrong':      [packageLine(), packageLine(0, [['cherry', 10]], { price: 5 })],
+    'normal product as package': [packageLine(1, undefined, { id: 'p2' })],
+  }
+  for (const [label, lines] of Object.entries(bad)) {
+    try { await assertFails(placePackages(lines)) } catch { throw new Error(`"${label}" was allowed`) }
+  }
+  // The order can't be worth less than its packages
+  await assertFails(placePackages([packageLine()], { subtotal: 100, total: 100, depositAmount: 50, remainingAmount: 50 }))
+  // More than 3 package lines
+  await assertFails(placePackages(Array(4).fill(packageLine())))
+})
+
+test('packages ATTACK: too little notice, missing date, WhatsApp-only / hidden / per-item category, hidden product', async () => {
+  await seedCatering()
+  await assertFails(placePackages([packageLine()], { deliveryDate: cairoDay(2) }))
+  await assertFails(placePackages([packageLine()], { deliveryDate: null }))
+  await assertSucceeds(placePackages([packageLine()], { deliveryDate: cairoDay(3) }))
+  for (const category of [{ orderMode: 'whatsapp' }, { visible: false }, { pricingMode: 'unit' }]) {
+    await seedCatering(category)
+    await assertFails(placePackages([packageLine()]))
+  }
+  await seedCatering({}, { available: false })
+  await assertFails(placePackages([packageLine()]))
+})
+
+test('packages ATTACK: skipping the check document, or writing one for another order', async () => {
+  await seedCatering()
+  let id = newId()
+  await assertFails(placeOrder(guestDb(), id, packageOrder(id, [packageLine()]), { stock: {}, check: false }))
+  id = newId()
+  await assertFails(placeOrder(guestDb(), id, packageOrder(id, [packageLine()], { packageLines: 0 }), { stock: {}, check: false }))
+  id = newId()
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id)))
+  await assertFails(setDoc(doc(guestDb(), 'orders', id, 'checks', 'packages'), {}))
+  await assertFails(getDoc(doc(guestDb(), 'orders', id, 'checks', 'packages')))
+})
+
+test('categories: catering options, image and description are validated; old documents stay valid', async () => {
+  const ref_ = doc(adminDb(), 'categories/c')
+  await assertSucceeds(setDoc(ref_, cat('c')))   // saved by the previous version of the site
+  await assertSucceeds(updateDoc(ref_, {
+    description: 'x'.repeat(200), imageUrl: 'https://example.com/a.jpg', imagePath: 'categories/c_1.jpg',
+    pricingMode: 'packages', flavorLabel: 'Topping', minPerFlavor: 10, leadTimeDays: 3, orderMode: 'whatsapp', displayStyle: 'menu' }))
+  await assertSucceeds(updateDoc(ref_, { description: '', imageUrl: '', imagePath: '', flavorLabel: '', minPerFlavor: null, leadTimeDays: null }))
+  const bad = [{ description: 'x'.repeat(201) }, { imagePath: 'products/x.jpg' }, { imageUrl: 5 }, { pricingMode: 'free' }, { flavorLabel: 'x'.repeat(21) },
+    { minPerFlavor: 0 }, { minPerFlavor: '10' }, { leadTimeDays: 61 }, { leadTimeDays: 1.5 }, { orderMode: 'phone' }, { displayStyle: 'grid' }]
+  for (const data of bad) {
+    try { await assertFails(updateDoc(ref_, data)) } catch { throw new Error(`${JSON.stringify(data).slice(0, 60)} was allowed`) }
+  }
+})
+
+test('category images: public read; only the admin uploads, images only, under 5 MB; admin can delete', async () => {
+  const admin = env.authenticatedContext('admin'), path = 'categories/c_1.jpg'
+  await assertSucceeds(upload(admin, path))
+  await assertSucceeds(getBytes(ref(env.unauthenticatedContext().storage(), path)))
+  for (const ctx of [env.unauthenticatedContext(), env.authenticatedContext('alice')]) {
+    await assertFails(upload(ctx, 'categories/evil.jpg'))
+    await assertFails(deleteObject(ref(ctx.storage(), path)))
+  }
+  await assertFails(upload(admin, 'categories/a.html', 'text/html'))
+  await assertFails(upload(admin, 'categories/a.svg', 'image/svg+xml'))
+  await assertFails(upload(admin, 'categories/big.jpg', 'image/jpeg', new Uint8Array(5 * 1024 * 1024 + 1)))
+  await assertSucceeds(deleteObject(ref(admin.storage(), path)))
+})
 
 test('ATTACK: non-admin writes a category', async () => {
   await assertSucceeds(setDoc(doc(adminDb(), 'categories/cookies'), cat('cookies')))

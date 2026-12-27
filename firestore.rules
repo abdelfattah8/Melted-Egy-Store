@@ -211,7 +211,70 @@ service cloud.firestore {
             && getAfter(userPath(request.auth.uid)).data.get('lastOrderAt', null) == request.time);
     }
 
-    // Field whitelist — exactly these 22 fields:
+    // ── Package lines (catering: "20 cups" split across toppings) ──
+    // An order that contains any has a 23rd field, packageLines = how many of its FIRST
+    // items are package lines (max 3), and must be created together with
+    // orders/{id}/checks/packages. That small document exists so these checks get their own
+    // 1,000-expression budget (they don't fit in the order's). Its rule reads the REAL
+    // product and category of every package line: the price and quantity are the product's
+    // package row; the category sells packages by cart (not WhatsApp); the flavor split adds
+    // up, uses only this product's flavors and respects the minimum; the delivery date
+    // respects the notice period; and the order isn't worth less than its packages.
+    function validPackageOrder(n, orderId) {
+      return n is int && n >= 1 && n <= 3
+        && existsAfter(/databases/$(database)/documents/orders/$(orderId)/checks/packages);
+    }
+    function packagesMatchOrder(o) { return packageLinesOk(o.items, o.packageLines, o.subtotal, o.deliveryDate); }
+    function packageLinesOk(items, n, subtotal, date) {
+      return packageLineOk(items[0], date)
+        && (n < 2 || packageLineOk(items[1], date))
+        && (n < 3 || packageLineOk(items[2], date))
+        && subtotal >= lineTotal(items[0]) + (n < 2 ? 0 : lineTotal(items[1])) + (n < 3 ? 0 : lineTotal(items[2]));
+    }
+    function lineTotal(i) { return i.price * i.quantity; }
+    // item.package = { id, label, quantity, index } · item.split = { flavorId: quantity }
+    function packageLineOk(i, date) {
+      return packageProductOk(i.package, i.price, i.split, get(/databases/$(database)/documents/products/$(i.id)).data, date);
+    }
+    function packageProductOk(pkg, price, split, p, date) {
+      return p.available != false
+        && packageRowOk(pkg, price, p.packages[pkg.index])
+        && packageCategoryOk(pkg.quantity, split, p.get('flavorIds', []), get(/databases/$(database)/documents/categories/$(p.category)).data, date);
+    }
+    function packageRowOk(pkg, price, row) {
+      return pkg.label == row.label && pkg.quantity == row.quantity && price == row.price;
+    }
+    function packageCategoryOk(qty, split, allowed, c, date) {
+      return c.visible != false && c.pricingMode == 'packages' && c.get('orderMode', 'cart') == 'cart'
+        && leadTimeOk(date, c.get('leadTimeDays', null))
+        && (c.allowsFlavors == true && allowed.size() > 0
+            ? allowed.hasAll(split.keys()) && splitOk(split.values(), split.size(), minPart(c.get('minPerFlavor', null), qty), qty)
+            : split.size() == 0);
+    }
+    // The minimum doesn't apply to a package smaller than it (the whole package is one flavor).
+    function minPart(min, qty) { return min == null ? 1 : (min > qty ? qty : min); }
+    // v = the quantities, up to 8 flavors: whole numbers, each >= min, adding up to qty.
+    function splitOk(v, n, min, qty) {
+      return n >= 1 && n <= 8 && v.join('-').matches('^[0-9]+(-[0-9]+)*$')
+        && v[0] >= min
+        && (n < 2 ? v[0] == qty : v[1] >= min
+        && (n < 3 ? v[0] + v[1] == qty : v[2] >= min
+        && (n < 4 ? v[0] + v[1] + v[2] == qty : v[3] >= min
+        && (n < 5 ? v[0] + v[1] + v[2] + v[3] == qty : v[4] >= min
+        && (n < 6 ? v[0] + v[1] + v[2] + v[3] + v[4] == qty : v[5] >= min
+        && (n < 7 ? v[0] + v[1] + v[2] + v[3] + v[4] + v[5] == qty : v[6] >= min
+        && (n < 8 ? v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] == qty : v[7] >= min
+        && v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7] == qty)))))));
+    }
+    // Rules only know UTC. Cairo is UTC+2 (+3 in summer), so "today" uses +2: never
+    // stricter than the checkout's own Cairo-time check.
+    function leadTimeOk(date, days) {
+      return days == null || (date is string
+        && timestamp.date(int(date[0:4]), int(date[5:7]), int(date[8:10]))
+           >= (request.time + duration.value(2, 'h')).date() + duration.value(days, 'd'));
+    }
+
+    // Field whitelist — exactly these 22 fields (+ packageLines, only on orders with packages):
     //   userId, isGuest, userInfo, items, subtotal, deliveryFee, deliveryFeeStatus, total,
     //   appliedOffer, appliedPromo, discountAmount, paymentMethod, requiresDeposit,
     //   depositAmount, remainingAmount, depositStatus, paymentProofPath, orderNote,
@@ -220,7 +283,7 @@ service cloud.firestore {
     // "size == 22" ⇒ all present and nothing else. (A literal keys().hasOnly([...22])
     // costs ~400 of the 1,000-expression budget and would cap orders at ~10 lines.)
     function validNewOrder(o, orderId) {
-      return o.size() == 22
+      return (o.size() == 22 || (o.size() == 23 && validPackageOrder(o.packageLines, orderId)))
         && validCustomer(o)
         // Lifecycle: always starts awaiting deposit review, timestamped by the server
         && o.status == 'pending_payment'
@@ -247,6 +310,14 @@ service cloud.firestore {
       allow read:   if request.auth != null && (resource.data.userId == request.auth.uid || isAdmin());
       allow update: if isAdmin();
       allow delete: if isAdmin();
+
+      // Written by the checkout with a package order (see validPackageOrder above).
+      match /checks/packages {
+        allow create: if request.resource.data.size() == 0
+          && orderCreatedInThisWrite(orderId)
+          && packagesMatchOrder(getAfter(orderPath(orderId)).data);
+        allow read, delete: if isAdmin();
+      }
     }
 
     // ── SETTINGS — anyone can read (transfer numbers shown at checkout), only admin writes
@@ -288,18 +359,34 @@ service cloud.firestore {
 
     // ── CATEGORIES ─────────────────────────────────────────────────────────
     // Anyone can read (shop tabs, home, box builder); only an admin writes, and only valid
-    // documents. The document id IS the slug that products store in `category`, so slugs
+    // documents. The second group of fields is optional, so categories saved before those
+    // options existed (and by the previous version of the site) stay valid.
+    // The document id IS the slug that products store in `category`, so slugs
     // are unique and can never be changed. Mirrors validateCategory() in categories.js.
     function validCategory(c, categoryId) {
       return c.keys().hasAll(['name', 'slug', 'order', 'visible', 'allowsFlavors', 'allowsExtras', 'boxMode'])
-        && c.keys().hasOnly(['name', 'slug', 'order', 'visible', 'allowsFlavors', 'allowsExtras', 'boxMode', 'createdAt', 'updatedAt'])
+        && c.keys().hasOnly(['name', 'slug', 'order', 'visible', 'allowsFlavors', 'allowsExtras', 'boxMode', 'createdAt', 'updatedAt',
+            'description', 'imageUrl', 'imagePath', 'pricingMode', 'flavorLabel', 'minPerFlavor', 'leadTimeDays', 'orderMode', 'displayStyle'])
         && strRange(c.name, 1, 40)
         && c.slug == categoryId
         && strRange(c.slug, 1, 40) && c.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
         && c.order is int && c.order >= 0
         && c.visible is bool && c.allowsFlavors is bool && c.allowsExtras is bool
-        && c.boxMode in ['mix', 'single'];
+        && c.boxMode in ['mix', 'single']
+        && validCategoryOptions(c);
     }
+    function validCategoryOptions(c) {
+      return strMax(c.get('description', ''), 200)
+        && strMax(c.get('imageUrl', ''), 1000)
+        && c.get('imagePath', '') is string && c.get('imagePath', '').matches('^(categories/[^/]{1,200})?$')
+        && c.get('pricingMode', 'unit') in ['unit', 'packages']
+        && strMax(c.get('flavorLabel', ''), 20)
+        && optionalInt(c.get('minPerFlavor', null), 1000)
+        && optionalInt(c.get('leadTimeDays', null), 60)
+        && c.get('orderMode', 'cart') in ['cart', 'whatsapp']
+        && c.get('displayStyle', 'cards') in ['cards', 'menu'];
+    }
+    function optionalInt(v, max) { return v == null || (v is int && v >= 1 && v <= max); }
 
     match /categories/{categoryId} {
       allow read:           if true;

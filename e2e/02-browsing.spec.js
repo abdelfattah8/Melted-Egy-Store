@@ -22,7 +22,7 @@ test('shop tabs: All / New / <visible categories in order> / Bites / Boxes', asy
 
   const anyPlain  = plains[0]
   // The first visible category that has a plain product drives the category-tab checks
-  const category  = visibleCategories(catalog).find(c => plains.some(p => p.category === c.slug))
+  const category  = visibleCategories(catalog).find(c => c.displayStyle !== 'menu' && plains.some(p => p.category === c.slug))
   const inCat     = plains.find(p => p.category === category?.slug)
   const notInCat  = plains.find(p => p.category !== category?.slug)
 

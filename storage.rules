@@ -48,6 +48,14 @@ service firebase.storage {
       allow write: if isAdmin();
     }
 
+    // ── CATEGORY IMAGES ───────────────────────────────────────────────────
+    // Admin only, images only, under 5 MB (the admin page resizes to < 500 KB first).
+    match /categories/{fileName} {
+      allow read:           if true;
+      allow create, update: if isAdmin() && isImageUnder5MB();
+      allow delete:         if isAdmin();
+    }
+
     // Default: deny everything not matched above
   }
 }

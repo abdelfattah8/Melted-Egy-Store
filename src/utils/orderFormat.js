@@ -65,6 +65,12 @@ export function cairoTodayStr() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: CAIRO_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 }
 
+/** ("2026-12-30", 3) → "2027-01-02" */
+export function addDaysStr(ymd, days) {
+  const [y, m, d] = ymd.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
+}
+
 /** "09:00" → "9:00 AM" */
 export function formatTime12(hhmm) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || '')

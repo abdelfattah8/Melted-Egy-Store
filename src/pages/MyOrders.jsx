@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext.jsx'
 import { useNavigate } from 'react-router-dom'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+import PackageDetails from '../components/PackageDetails.jsx'
 import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
 import { hasDepositBreakdown, REMAINING_METHOD_LABELS, formatDeliverySchedule, SCHEDULE_PENDING_TEXT, DELIVERY_FEE_PENDING_TEXT, hasDeferredDelivery, deliveryMoney } from '../utils/orderFormat.js'
 
@@ -121,9 +122,10 @@ export default function MyOrders() {
                       {item.boxChoices.map(c => c.quantity > 1 ? `${c.name} ×${c.quantity}` : c.name).join(' · ')}
                     </div>
                   )}
+                  <PackageDetails item={item} />
                   {item.flavor && (
                     <div style={{ fontSize: 12, color: 'var(--brown)', marginTop: 3, fontWeight: 600 }}>
-                      Flavor: {item.flavor.name}
+                      {item.flavorLabel || 'Flavor'}: {item.flavor.name}
                     </div>
                   )}
                   {item.extras?.length > 0 && (

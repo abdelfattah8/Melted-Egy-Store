@@ -1,10 +1,13 @@
 import { useState } from 'react'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faHeart as faHeartSolid, faCircleXmark, faCookieBite, faWandMagicSparkles, faBoxOpen, faJarWheat } from '@fortawesome/free-solid-svg-icons'
+import { faHeart as faHeartSolid, faCircleXmark, faCookieBite, faWandMagicSparkles, faBoxOpen, faBoxesStacked, faJarWheat } from '@fortawesome/free-solid-svg-icons'
 import BoxBuilderModal from './BoxBuilderModal.jsx'
 import ExtrasModal from './ExtrasModal.jsx'
 import { useFlavors, useCategories } from '../hooks/useCatalog.js'
 import { categoryIcon, categoryLabel, boxModeOf } from '../utils/categories.js'
+import { isPackageProduct, isWhatsappCategory, lowestPackagePrice, packageFlavorIds, packagesOf, whatsappOrderMessage } from '../utils/packages.js'
+import PackageModal from './PackageModal.jsx'
+import WhatsAppOrderButton from './WhatsAppOrderButton.jsx'
 
 const faHeartOutline = { prefix: 'far', iconName: 'heart', icon: [512, 512, [], 'f004', 'M378.9 80c-27.3 0-53 13.1-69 35.2l-34.4 47.6c-4.5 6.2-11.7 9.9-19.4 9.9s-14.9-3.7-19.4-9.9l-34.4-47.6c-16-22.1-41.7-35.2-69-35.2-47 0-85.1 38.1-85.1 85.1 0 49.9 32 98.4 68.1 142.3 41.1 50 91.4 94 125.9 120.3 3.2 2.4 7.9 4.2 14 4.2s10.8-1.8 14-4.2c34.5-26.3 84.8-70.4 125.9-120.3 36.2-43.9 68.1-92.4 68.1-142.3 0-47-38.1-85.1-85.1-85.1zM271 87.1c25-34.6 65.2-55.1 107.9-55.1 73.5 0 133.1 59.6 133.1 133.1 0 68.6-42.9 128.9-79.1 172.8-44.1 53.6-97.3 100.1-133.8 127.9-12.3 9.4-27.5 14.1-43.1 14.1s-30.8-4.7-43.1-14.1C176.4 438 123.2 391.5 79.1 338 42.9 294.1 0 233.7 0 165.1 0 91.6 59.6 32 133.1 32 175.8 32 216 52.5 241 87.1l15 20.7 15-20.7z'] }
 import toast from 'react-hot-toast'
@@ -18,6 +21,7 @@ export default function ProductCard({ product, boxUnavailable = false }) {
   const [qty, setQty]           = useState(0)
   const [boxModal, setBoxModal] = useState(false)
   const [extrasModal, setExtrasModal] = useState(false)
+  const [packageModal, setPackageModal] = useState(false)
   const allFlavors = useFlavors()
   const { map: catMap } = useCategories()
   const category    = catMap[product.category]
@@ -29,10 +33,17 @@ export default function ProductCard({ product, boxUnavailable = false }) {
   const isMixBox      = product.type === 'box' && boxModeOf(product) === 'mix'
 
   const activePrice   = product.onSale && product.salePrice ? product.salePrice : product.price
-  const onSale        = product.onSale && product.salePrice && product.salePrice < product.price
+  // Catering-style category: sold in packages, and/or ordered through WhatsApp
+  const byPackage     = isPackageProduct(product, catMap)
+  const packages      = byPackage ? packagesOf(product) : []
+  const viaWhatsapp   = isWhatsappCategory(category)
+  const toppingIds    = byPackage ? packageFlavorIds(product, category) : []
+  const noToppings    = toppingIds.length > 0 && allFlavors.length > 0 && !allFlavors.some(f => toppingIds.includes(f.id) && f.active !== false)
+
+  const onSale        = !byPackage && product.onSale && product.salePrice && product.salePrice < product.price
   const discountPct   = onSale ? Math.round((1 - product.salePrice / product.price) * 100) : 0
   const wishlisted    = isWishlisted(product.id)
-  const isUnavailable = boxUnavailable || !product.available || (typeof product.stock === 'number' && product.stock <= 0)
+  const isUnavailable = boxUnavailable || (byPackage && (!packages.length || noToppings)) || !product.available || (typeof product.stock === 'number' && product.stock <= 0)
   const maxQty        = typeof product.stock === 'number' && product.stock > 0 ? product.stock : 100
   // Sum across lines — a product with extras can occupy several cart lines
   const inCart        = cartItems.filter(i => i.id === product.id).reduce((s, i) => s + i.quantity, 0)
@@ -133,7 +144,11 @@ export default function ProductCard({ product, boxUnavailable = false }) {
         <div className="product-card-bottom">
         {/* Price */}
         <div style={{ marginBottom: 16 }}>
-          {onSale ? (
+          {byPackage ? (
+            <div className="product-card-price">
+              {packages.length > 1 && <span>From </span>}{lowestPackagePrice(packages)} <span>EGP</span>
+            </div>
+          ) : onSale ? (
             <div className="price-sale-wrapper">
               <span className="price-original">{product.price} EGP</span>
               <span className="price-sale">{product.salePrice} EGP</span>
@@ -155,6 +170,13 @@ export default function ProductCard({ product, boxUnavailable = false }) {
           </p>
         )}
 
+        {packages.length > 0 && (
+          <p style={{ fontSize: 12, color: 'var(--text-light)', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <FontAwesomeIcon icon={faBoxesStacked} style={{ fontSize: 11 }} />
+            {packages.map(r => r.label).join(' · ')}
+          </p>
+        )}
+
         {/* Box size hint */}
         {isMixBox && product.boxSize > 0 && (
           <p style={{ fontSize: 12, color: 'var(--text-light)', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -170,6 +192,16 @@ export default function ProductCard({ product, boxUnavailable = false }) {
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#e53935', fontWeight: 600 }}>
             <FontAwesomeIcon icon={faCircleXmark} style={{ fontSize: 14 }} /> Currently Unavailable
           </span>
+        ) : byPackage ? (
+          <button
+            className="add-to-cart-btn"
+            onClick={() => setPackageModal(true)}
+            style={{ width: '100%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 7 }}
+          >
+            <FontAwesomeIcon icon={faBoxesStacked} style={{ fontSize: 14 }} /> {viaWhatsapp ? 'DM to order' : 'Choose Package'}
+          </button>
+        ) : viaWhatsapp ? (
+          <WhatsAppOrderButton message={whatsappOrderMessage({ product, category })} style={{ width: '100%' }} />
         ) : product.type === 'box' ? (
           <button
             className="add-to-cart-btn"
@@ -210,7 +242,8 @@ export default function ProductCard({ product, boxUnavailable = false }) {
       </div>
 
       {boxModal && <BoxBuilderModal box={product} onClose={() => setBoxModal(false)} />}
-      {extrasModal && <ExtrasModal product={{ ...product, extraIds }} onClose={() => setExtrasModal(false)} />}
+      {extrasModal && <ExtrasModal product={{ ...product, extraIds }} flavorLabel={category?.flavorLabel} onClose={() => setExtrasModal(false)} />}
+      {packageModal && <PackageModal products={[product]} category={category} onClose={() => setPackageModal(false)} />}
     </div>
   )
 }

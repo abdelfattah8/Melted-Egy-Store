@@ -69,7 +69,8 @@ const deliveryItems = [
 ]
 
 // Curated photo + copy for the original categories. Which cards show, and in what
-// order, comes from the admin-managed categories (visible ones only). A category the
+// order, comes from the admin-managed categories (visible ones only); an image or
+// description set there replaces the one below. A category the
 // admin adds later gets a plain card with its icon; a renamed one shows its new name.
 const CATEGORY_CARDS = [
   { cat: 'cookies',    img: baker1,      imgAlt: 'Handcrafted Melted cookies',            name: 'Cookies',    desc: 'Warm, soft and freshly baked cookies with rich fillings and irresistibly gooey centers' },
@@ -83,8 +84,15 @@ const BITES_CARD = { cat: 'bites', img: secBites, imgAlt: 'Melted handcrafted bi
 function homeCategoryCards(visibleCategories) {
   const cards = visibleCategories.map(c => {
     const curated = CATEGORY_CARDS.find(x => x.cat === c.slug)
-    if (curated) return c.name === CARD_DEFAULT_NAMES[c.slug] ? curated : { ...curated, name: c.name }
-    return { cat: c.slug, img: null, icon: categoryIcon(c.slug), imgAlt: c.name, name: c.name, desc: `Discover our handcrafted ${c.name.toLowerCase()}` }
+    const base = curated
+      ? (c.name === CARD_DEFAULT_NAMES[c.slug] ? curated : { ...curated, name: c.name })
+      : { cat: c.slug, img: null, icon: categoryIcon(c.slug), imgAlt: c.name, name: c.name, desc: `Discover our handcrafted ${c.name.toLowerCase()}` }
+    // The admin's own image / description win over the defaults
+    return {
+      ...base,
+      ...(c.imageUrl    ? { img: c.imageUrl, imgAlt: `Melted ${c.name}` } : {}),
+      ...(c.description ? { desc: c.description } : {}),
+    }
   })
   return [...cards, BITES_CARD]
 }
@@ -400,6 +408,7 @@ export default function Home() {
                       src={img}
                       alt={imgAlt}
                       loading="lazy"
+                      onError={e => { e.currentTarget.style.visibility = 'hidden' }}   // image just replaced by the admin
                       style={{
                         width: '100%',
                         height: '100%',

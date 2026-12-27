@@ -12,7 +12,7 @@ import toast from 'react-hot-toast'
  * - bites (REQUIRED single-flavor choice from the flavors list, plus extras
  *   checkboxes when assigned). Total = (base + selected extras) × quantity.
  */
-export default function ExtrasModal({ product, onClose }) {
+export default function ExtrasModal({ product, flavorLabel = 'Flavor', onClose }) {
   const { addToCartWithExtras, cartItems } = useCart()
   const allExtras  = useExtras()
   const allFlavors = useFlavors()
@@ -59,12 +59,12 @@ export default function ExtrasModal({ product, onClose }) {
   }
 
   function handleAdd() {
-    if (!flavorChosen) { toast.error('Please pick a flavor first'); return }
+    if (!flavorChosen) { toast.error(`Please pick a ${flavorLabel.toLowerCase()} first`); return }
     if (canAddMore === 0) { toast.error(`Only ${maxQty} available`); return }
     const toAdd  = Math.min(qty, canAddMore)
     const flavor = needsFlavor ? activeFlavors.find(f => f.id === flavorId) : null
     addToCartWithExtras(
-      { ...product, price: basePrice },
+      { ...product, price: basePrice, ...(flavor ? { flavorLabel } : {}) },
       toAdd,
       chosen.map(x => ({ id: x.id, name: x.name, price: x.price })),
       flavor ? { id: flavor.id, name: flavor.name } : null
@@ -91,7 +91,7 @@ export default function ExtrasModal({ product, onClose }) {
           </div>
           <p className="bbm-instruction">
             {needsFlavor
-              ? `Pick your flavor and quantity${available.length > 0 ? ' — extras optional' : ''}`
+              ? `Pick your ${flavorLabel.toLowerCase()} and quantity${available.length > 0 ? ' — extras optional' : ''}`
               : `Pick your quantity${available.length > 0 ? ' and any extras you’d like' : ''}`}
           </p>
         </div>
@@ -115,7 +115,7 @@ export default function ExtrasModal({ product, onClose }) {
           {/* Flavor — exactly one, required for bites */}
           {needsFlavor && (
             <>
-              <p className="exm-section-label">Flavor <span>(pick exactly one)</span></p>
+              <p className="exm-section-label">{flavorLabel} <span>(pick exactly one)</span></p>
               <div className="exm-list" style={{ marginBottom: available.length ? 18 : 0 }}>
                 {activeFlavors.map(f => {
                   const isOn = flavorId === f.id
@@ -166,7 +166,7 @@ export default function ExtrasModal({ product, onClose }) {
             <button className="btn btn-outline btn-sm" onClick={onClose}>Cancel</button>
             <button className="btn btn-primary" onClick={handleAdd} disabled={!canAdd} style={{ opacity: canAdd ? 1 : 0.55 }}>
               {!flavorChosen
-                ? 'Pick a flavor'
+                ? `Pick a ${flavorLabel.toLowerCase()}`
                 : <><FontAwesomeIcon icon={faCartShopping} style={{ fontSize: 14 }} /> Add {qty > 1 ? `${qty} items` : 'item'} — {total} EGP</>}
             </button>
           </div>

@@ -1,16 +1,28 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { collection, getDocs, getDoc, setDoc, updateDoc, deleteDoc, doc, writeBatch, query, where, limit, getCountFromServer, serverTimestamp } from 'firebase/firestore'
+import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faPencil, faTrash, faXmark, faCircleCheck, faCircleXmark, faArrowUp, faArrowDown, faTriangleExclamation, faIceCream, faJarWheat, faLayerGroup, faWandMagicSparkles } from '@fortawesome/free-solid-svg-icons'
-import { db } from '../../firebase/config.jsx'
+import { faPencil, faTrash, faXmark, faCircleCheck, faCircleXmark, faArrowUp, faArrowDown, faTriangleExclamation, faIceCream, faJarWheat, faLayerGroup, faWandMagicSparkles, faCamera, faBoxesStacked, faClock } from '@fortawesome/free-solid-svg-icons'
+import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
+import { db, storage } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
 import { resetCategoriesCache } from '../../hooks/useCatalog.js'
-import { DEFAULT_CATEGORIES, CATEGORY_NAME_MAX, slugify, validateCategory, toCategory, byCategoryOrder, categoryIcon } from '../../utils/categories.js'
+import { compressImage } from '../../utils/imageCompress.js'
+import { DEFAULT_CATEGORIES, CATEGORY_NAME_MAX, CATEGORY_DESC_MAX, FLAVOR_LABEL_MAX, MIN_PER_FLAVOR_MAX, LEAD_TIME_MAX, slugify, validateCategory, toCategory, byCategoryOrder, categoryIcon } from '../../utils/categories.js'
 import toast from 'react-hot-toast'
 
-const EMPTY = { name: '', slug: '', visible: true, allowsFlavors: false, allowsExtras: false, boxMode: 'mix' }
+const EMPTY = {
+  name: '', slug: '', visible: true, allowsFlavors: false, allowsExtras: false, boxMode: 'mix',
+  description: '', imageUrl: '', imagePath: '',
+  pricingMode: 'unit', flavorLabel: '', minPerFlavor: '', leadTimeDays: '', orderMode: 'cart', displayStyle: 'cards',
+}
+const intOrNull = v => (String(v).trim() === '' ? null : Number(v))
+
+function removeImage(path) {
+  if (path) deleteObject(ref(storage, path)).catch(err => console.warn('Old category image not deleted:', err?.code || err))
+}
 const BOX_MODE_LABEL = { mix: 'Mix — customer picks N pieces', single: 'Single — customer picks one' }
 
 const badge = (on, color, bg) => ({
@@ -32,6 +44,7 @@ export default function AdminCategories() {
   const [form,      setForm]      = useState(EMPTY)
   const [errors,    setErrors]    = useState({})
   const [saving,    setSaving]    = useState(false)
+  const [image,     setImage]     = useState(null)   // new picture, already resized: { blob, preview }
   const [seeding,   setSeeding]   = useState(false)
   const [toDelete,  setToDelete]  = useState(null)   // { cat, count }
 
@@ -60,12 +73,17 @@ export default function AdminCategories() {
   useEffect(() => { load() }, [])
 
   function openNew() {
-    setEditing(null); setForm(EMPTY); setErrors({}); setModal(true)
+    setEditing(null); setForm(EMPTY); setImage(null); setErrors({}); setModal(true)
   }
   function openEdit(c) {
     setEditing(c)
-    setForm({ name: c.name, slug: c.slug, visible: c.visible, allowsFlavors: c.allowsFlavors, allowsExtras: c.allowsExtras, boxMode: c.boxMode })
-    setErrors({}); setModal(true)
+    setForm({
+      name: c.name, slug: c.slug, visible: c.visible, allowsFlavors: c.allowsFlavors, allowsExtras: c.allowsExtras, boxMode: c.boxMode,
+      description: c.description, imageUrl: c.imageUrl, imagePath: c.imagePath,
+      pricingMode: c.pricingMode, flavorLabel: c.flavorLabel === 'Flavor' ? '' : c.flavorLabel,
+      minPerFlavor: c.minPerFlavor ?? '', leadTimeDays: c.leadTimeDays ?? '', orderMode: c.orderMode, displayStyle: c.displayStyle,
+    })
+    setImage(null); setErrors({}); setModal(true)
   }
 
   // Slug follows the name while creating; it can't change afterwards (products store it)
@@ -75,27 +93,73 @@ export default function AdminCategories() {
     setErrors(prev => ({ ...prev, name: '', slug: '' }))
   }
 
+  const setField = k => e => {
+    const { value } = e.target
+    setForm(f => ({ ...f, [k]: value })); setErrors(prev => ({ ...prev, [k]: '' }))
+  }
+
+  async function handleImage(e) {
+    const file = e.target.files[0]
+    e.target.value = ''
+    if (!file) return
+    if (!file.type.startsWith('image/')) { toast.error('Please select an image file'); return }
+    if (file.size > 25 * 1024 * 1024)    { toast.error('Image must be under 25MB'); return }
+    try {
+      const blob = await compressImage(file)
+      setImage({ blob, preview: URL.createObjectURL(blob) })
+    } catch { toast.error('This image couldn’t be read — please use a JPG or PNG') }
+  }
+
+  function clearImage() {
+    setImage(null); setForm(f => ({ ...f, imageUrl: '', imagePath: '' }))
+  }
+
   async function handleSave() {
-    const data = { ...form, name: form.name.trim(), slug: (editing ? editing.slug : form.slug).trim() }
+    const data = {
+      ...form, description: form.description.trim(), flavorLabel: form.flavorLabel.trim(),
+      minPerFlavor: intOrNull(form.minPerFlavor), leadTimeDays: intOrNull(form.leadTimeDays),
+      name: form.name.trim(), slug: (editing ? editing.slug : form.slug).trim(),
+    }
     const errs = validateCategory(data)
     setErrors(errs)
     if (Object.keys(errs).length) return
     setSaving(true)
+    let uploadedPath = ''
     try {
-      const ref = doc(db, 'categories', data.slug)
-      const fields = { name: data.name, visible: data.visible, allowsFlavors: data.allowsFlavors, allowsExtras: data.allowsExtras, boxMode: data.boxMode, updatedAt: serverTimestamp() }
+      const catRef = doc(db, 'categories', data.slug)
+      if (!editing && (await getDoc(catRef)).exists()) { setErrors({ slug: 'A category with this slug already exists' }); setSaving(false); return }
+      let { imageUrl, imagePath } = data
+      if (image) {
+        imagePath = `categories/${data.slug}_${Date.now()}.jpg`
+        const fileRef = ref(storage, imagePath)
+        // Every upload has its own name, so browsers may keep it for a year
+        await uploadBytes(fileRef, image.blob, { contentType: 'image/jpeg', cacheControl: 'public, max-age=31536000' })
+        uploadedPath = imagePath
+        imageUrl = await getDownloadURL(fileRef)
+      }
+      const fields = {
+        name: data.name, visible: data.visible, allowsFlavors: data.allowsFlavors, allowsExtras: data.allowsExtras, boxMode: data.boxMode,
+        description: data.description, imageUrl, imagePath,
+        pricingMode: data.pricingMode, flavorLabel: data.flavorLabel, minPerFlavor: data.minPerFlavor,
+        leadTimeDays: data.leadTimeDays, orderMode: data.orderMode, displayStyle: data.displayStyle,
+        updatedAt: serverTimestamp(),
+      }
       if (editing) {
-        await updateDoc(ref, fields)
+        await updateDoc(catRef, fields)
+        if (editing.imagePath && editing.imagePath !== imagePath) removeImage(editing.imagePath)
         toast.success('Category updated')
       } else {
-        if ((await getDoc(ref)).exists()) { setErrors({ slug: 'A category with this slug already exists' }); setSaving(false); return }
         const order = cats.reduce((m, c) => Math.max(m, c.order + 1), 0)
-        await setDoc(ref, { ...fields, slug: data.slug, order, createdAt: serverTimestamp() })
+        await setDoc(catRef, { ...fields, slug: data.slug, order, createdAt: serverTimestamp() })
         toast.success('Category added')
       }
       refreshStorefrontCache()
       setModal(false); load()
-    } catch (err) { console.error(err); toast.error('Failed to save: ' + (err.code || err.message)) }
+    } catch (err) {
+      console.error(err)
+      removeImage(uploadedPath)   // the category wasn't saved, so don't leave the file behind
+      toast.error(err.code === 'storage/unauthorized' ? 'Image upload was blocked — publish the new Storage rules first' : 'Failed to save: ' + (err.code || err.message))
+    }
     setSaving(false)
   }
 
@@ -158,13 +222,17 @@ export default function AdminCategories() {
     if (count > 0) { navigate('/admin/products'); return }   // blocked → go fix the products
     try {
       await deleteDoc(doc(db, 'categories', cat.slug))
+      removeImage(cat.imagePath)
       refreshStorefrontCache()
       toast.success(`${cat.name} deleted`)
       load()
     } catch (err) { console.error(err); toast.error('Failed to delete') }
   }
 
-  const blocked = toDelete?.count > 0
+  const blocked   = toDelete?.count > 0
+  const picture   = image?.preview || form.imageUrl
+  const hintStyle = { fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }
+  const fieldError = k => errors[k] && <div className="field-error"><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> {errors[k]}</div>
 
   return (
     <>
@@ -225,7 +293,9 @@ export default function AdminCategories() {
                   </td>
                   <td data-label="Name">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-                      <FontAwesomeIcon icon={categoryIcon(c.slug)} style={{ color: 'var(--brown-light)' }} /> {c.name}
+                      {c.imageUrl
+                        ? <img src={c.imageUrl} alt="" loading="lazy" style={{ width: 34, height: 34, borderRadius: 8, objectFit: 'cover' }} />
+                        : <FontAwesomeIcon icon={categoryIcon(c.slug)} style={{ color: 'var(--brown-light)' }} />} {c.name}
                     </span>
                     <span style={{ display: 'block', fontSize: 11, color: 'var(--text-light)', fontFamily: 'monospace' }}>{c.slug}</span>
                   </td>
@@ -239,9 +309,12 @@ export default function AdminCategories() {
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <span style={badge(c.allowsFlavors, 'var(--brown)', 'var(--pink-light)')}><FontAwesomeIcon icon={faIceCream} style={{ fontSize: 10 }} /> Flavors{c.allowsFlavors ? '' : ' off'}</span>
                       <span style={badge(c.allowsExtras, '#2E7D32', '#E8F5E9')}><FontAwesomeIcon icon={faJarWheat} style={{ fontSize: 10 }} /> Extras{c.allowsExtras ? '' : ' off'}</span>
+                      {c.pricingMode === 'packages' && <span style={badge(true, 'var(--brown)', 'var(--pink-light)')}><FontAwesomeIcon icon={faBoxesStacked} style={{ fontSize: 10 }} /> Packages</span>}
+                      {c.leadTimeDays && <span style={badge(true, '#E65100', '#FFF3E0')}><FontAwesomeIcon icon={faClock} style={{ fontSize: 10 }} /> {c.leadTimeDays}d notice</span>}
+                      {c.orderMode === 'whatsapp' && <span style={badge(true, '#2E7D32', '#E8F5E9')}><FontAwesomeIcon icon={faWhatsapp} style={{ fontSize: 11 }} /> WhatsApp</span>}
                     </div>
                   </td>
-                  <td data-label="Box mode" style={{ fontSize: 13 }}>{c.boxMode === 'mix' ? 'Mix (N pieces)' : 'Single'}</td>
+                  <td data-label="Box mode" style={{ fontSize: 13 }}>{c.pricingMode === 'packages' ? '—' : c.boxMode === 'mix' ? 'Mix (N pieces)' : 'Single'}</td>
                   <td className="stack-full">
                     <button className="btn-icon" onClick={() => openEdit(c)} title="Edit"><FontAwesomeIcon icon={faPencil} style={{ fontSize: 15 }} /></button>
                     <button className="btn-icon delete" onClick={() => askDelete(c)} title="Delete"><FontAwesomeIcon icon={faTrash} style={{ fontSize: 15 }} /></button>
@@ -255,7 +328,7 @@ export default function AdminCategories() {
 
       {modal && (
         <div className="modal-overlay" onClick={e => e.target === e.currentTarget && setModal(false)}>
-          <div className="modal" style={{ maxWidth: 480 }}>
+          <div className="modal" style={{ maxWidth: 540 }}>
             <button className="modal-close" onClick={() => setModal(false)}><FontAwesomeIcon icon={faXmark} style={{ fontSize: 18 }} /></button>
             <h3 style={{ marginBottom: 22 }}>{editing ? 'Edit Category' : 'New Category'}</h3>
 
@@ -279,13 +352,94 @@ export default function AdminCategories() {
             </div>
 
             <div className="form-group">
+              <label className="form-label">Description <span style={hintStyle}>— shown on the home page card</span></label>
+              <textarea rows={2} maxLength={CATEGORY_DESC_MAX} value={form.description} onChange={setField('description')} placeholder="Leave empty for the default text" style={{ resize: 'vertical' }} />
+              <div style={{ fontSize: 11, color: 'var(--text-light)', textAlign: 'right' }}>{form.description.length}/{CATEGORY_DESC_MAX}</div>
+              {fieldError('description')}
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Image <span style={hintStyle}>— made smaller automatically</span></label>
+              <label className="upload-area-v2" style={{ display: 'block', cursor: 'pointer' }}>
+                <input type="file" accept="image/*" onChange={handleImage} style={{ display: 'none' }} />
+                {picture
+                  ? <img src={picture} alt="Category preview" style={{ maxWidth: '100%', maxHeight: 180, borderRadius: 8 }} />
+                  : <div className="upload-placeholder">
+                      <div className="upload-icon"><FontAwesomeIcon icon={faCamera} style={{ fontSize: 34, color: 'var(--brown-light)' }} /></div>
+                      <p className="upload-text">Click to upload image</p>
+                    </div>}
+              </label>
+              {picture && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, fontSize: 12, color: 'var(--text-light)' }}>
+                  <span>Click the image to replace it</span>
+                  <button type="button" onClick={clearImage} style={{ background: 'none', color: '#C62828', fontSize: 12, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <FontAwesomeIcon icon={faTrash} style={{ fontSize: 11 }} /> Remove image
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="form-row">
+              <div className="form-group">
+                <label className="form-label">Pricing</label>
+                <select aria-label="Pricing" value={form.pricingMode} onChange={setField('pricingMode')}>
+                  <option value="unit">Per item (normal)</option>
+                  <option value="packages">Packages (10 cups, 20 cups…)</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Ordering</label>
+                <select aria-label="Ordering" value={form.orderMode} onChange={setField('orderMode')}>
+                  <option value="cart">Cart and checkout</option>
+                  <option value="whatsapp">WhatsApp (“DM to order”)</option>
+                </select>
+              </div>
+            </div>
+            <div className="form-row">
+              <div className="form-group">
+                <label className="form-label">Shop display</label>
+                <select aria-label="Shop display" value={form.displayStyle} onChange={setField('displayStyle')}>
+                  <option value="cards">Cards</option>
+                  <option value="menu">Menu list</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Notice needed (days)</label>
+                <input aria-label="Notice needed" type="number" min={1} max={LEAD_TIME_MAX} step={1} placeholder="None" value={form.leadTimeDays} onChange={setField('leadTimeDays')} className={errors.leadTimeDays ? 'error' : ''} />
+                {fieldError('leadTimeDays')}
+              </div>
+            </div>
+            {form.allowsFlavors && (
+              <div className="form-row">
+                <div className="form-group">
+                  <label className="form-label">Flavors are called</label>
+                  <input aria-label="Flavors are called" placeholder="Flavor" maxLength={FLAVOR_LABEL_MAX} value={form.flavorLabel} onChange={setField('flavorLabel')} />
+                  {fieldError('flavorLabel')}
+                </div>
+                {form.pricingMode === 'packages' && (
+                  <div className="form-group">
+                    <label className="form-label">Minimum per {(form.flavorLabel.trim() || 'Flavor').toLowerCase()}</label>
+                    <input aria-label="Minimum per flavor" type="number" min={1} max={MIN_PER_FLAVOR_MAX} step={1} placeholder="None" value={form.minPerFlavor} onChange={setField('minPerFlavor')} className={errors.minPerFlavor ? 'error' : ''} />
+                    {fieldError('minPerFlavor')}
+                  </div>
+                )}
+              </div>
+            )}
+            {form.pricingMode === 'packages' && (
+              <div className="alert alert-info" style={{ fontSize: 13, marginBottom: 18 }}>
+                Each product here needs package rows (Products → Edit); until then it shows as unavailable. Extras, sale prices, boxes and bites aren’t used in package categories.
+                {editing && editing.pricingMode !== 'packages' && counts[editing.slug] > 0 && <strong> This category already has {counts[editing.slug]} product{counts[editing.slug] === 1 ? '' : 's'}.</strong>}
+              </div>
+            )}
+
+            {form.pricingMode === 'unit' && <div className="form-group">
               <label className="form-label">Box mode</label>
-              <select value={form.boxMode} onChange={e => setForm(f => ({ ...f, boxMode: e.target.value }))}>
+              <select aria-label="Box mode" value={form.boxMode} onChange={e => setForm(f => ({ ...f, boxMode: e.target.value }))}>
                 <option value="mix">{BOX_MODE_LABEL.mix}</option>
                 <option value="single">{BOX_MODE_LABEL.single}</option>
               </select>
               <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>How boxes in this category are filled. Mix: repeats allowed, you set the size per box.</div>
-            </div>
+            </div>}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 24 }}>
               {[

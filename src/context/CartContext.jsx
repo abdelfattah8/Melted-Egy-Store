@@ -10,6 +10,12 @@ export function useCart() { return useContext(CartContext) }
 // extras keep their plain product id, so existing carts/logic are unaffected.
 export function cartLineKey(item) { return item.cartKey || item.id }
 
+// One line per product + package + flavor split
+export function packageLineKey(productId, packageId, split) {
+  const parts = Object.entries(split).sort(([a], [b]) => a.localeCompare(b)).map(([id, n]) => `${id}*${n}`)
+  return [productId, `p:${packageId}`, ...parts].join('::')
+}
+
 // Unit price of a cart line including its selected extras. `price` stays the BASE
 // product price so offer/discount math keeps working on base prices only.
 export function itemUnitPrice(item) {
@@ -112,6 +118,21 @@ export function CartProvider({ children }) {
     })
   }
 
+  // A catering package: `quantity` counts packages, `split` is { flavorId: pieces }
+  function addPackageToCart(product, pkg, split, flavorNames, flavorLabel) {
+    const cartKey = packageLineKey(product.id, pkg.id, split)
+    setCartItems(prev => {
+      if (prev.some(i => cartLineKey(i) === cartKey)) {
+        return prev.map(i => cartLineKey(i) === cartKey ? { ...i, quantity: Math.min(i.quantity + 1, stockMax(i)) } : i)
+      }
+      const { id, name, category, imageUrl = '', stock = null } = product
+      return [...prev, {
+        id, name, category, imageUrl, stock, cartKey, type: 'package', price: pkg.price, quantity: 1,
+        package: { id: pkg.id, label: pkg.label, quantity: pkg.quantity }, split, flavorNames, flavorLabel,
+      }]
+    })
+  }
+
   function addBoxToCart(box, choices) {
     setCartItems(prev => {
       const exists = prev.find(i => i.id === box.id)
@@ -161,7 +182,7 @@ export function CartProvider({ children }) {
   return (
     <CartContext.Provider value={{
       cartItems, cartOpen, setCartOpen,
-      addToCart, addToCartWithExtras, removeFromCart, updateQuantity, clearCart, addBoxToCart,
+      addToCart, addToCartWithExtras, removeFromCart, updateQuantity, clearCart, addBoxToCart, addPackageToCart,
       subtotal, itemCount,
       appliedOffer, applyOffer, removeOffer,
       offerDiscount,

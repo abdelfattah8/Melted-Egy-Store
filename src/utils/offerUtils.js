@@ -32,6 +32,9 @@ export function offerRequiresSelection(offer) {
   return offer?.type === 'buy1get1' || offer?.type === 'buy2get1' || offer?.type === 'box_gift'
 }
 
+// Buy-X-get-1 and free-gift offers are for single items: never boxes or catering packages
+const isSingleItem = i => i.type !== 'box' && i.type !== 'package'
+
 export function computeOfferResult(offer, cartItems, baseDeliveryFee) {
   if (!offer || cartItems.length === 0) {
     return { discountAmount: 0, finalDeliveryFee: baseDeliveryFee, isValid: false }
@@ -67,17 +70,17 @@ export function computeOfferResult(offer, cartItems, baseDeliveryFee) {
     if (giftIds.length && !giftIds.includes(gift.id)) {
       return { discountAmount: 0, finalDeliveryFee: baseDeliveryFee, isValid: false, reason: 'gift_missing' }
     }
-    const giftLine = cartItems.find(i => i.id === gift.id && i.type !== 'box')
+    const giftLine = cartItems.find(i => i.id === gift.id && isSingleItem(i))
     if (!giftLine || giftLine.quantity < 1) {
       return { discountAmount: 0, finalDeliveryFee: baseDeliveryFee, isValid: false, reason: 'gift_missing' }
     }
     return { discountAmount: giftLine.price, finalDeliveryFee: baseDeliveryFee, isValid: true }
   }
 
-  // BOGO offers work with bites only — boxes never qualify, neither toward the required
+  // BOGO offers work with bites only — boxes and packages never qualify, neither toward the required
   // count nor as the free item. Expand the qualifying bites into individual price units.
   const units = qualifying
-    .filter(i => i.type !== 'box')
+    .filter(isSingleItem)
     .flatMap(i => Array(Math.max(0, i.quantity)).fill(i.price))
 
   if (offer.type === 'buy1get1') {
@@ -110,7 +113,7 @@ export function getOfferDisplayUnits(offer, cartItems) {
   if (offer.type === 'box_gift') {
     const offerIds = getOfferProductIds(offer)
     const box = cartItems.find(i => i.type === 'box' && (offerIds.length === 0 || offerIds.includes(i.id)))
-    const giftLine = offer.giftItem ? cartItems.find(i => i.id === offer.giftItem.id && i.type !== 'box') : null
+    const giftLine = offer.giftItem ? cartItems.find(i => i.id === offer.giftItem.id && isSingleItem(i)) : null
     const units = []
     if (box)      units.push({ name: box.name,      price: box.price,      imageUrl: box.imageUrl || null,      isFree: false })
     if (giftLine) units.push({ name: giftLine.name, price: giftLine.price, imageUrl: giftLine.imageUrl || null, isFree: true })
@@ -125,7 +128,7 @@ export function getOfferDisplayUnits(offer, cartItems) {
     : cartItems
 
   const units = qualifying
-    .filter(i => i.type !== 'box')
+    .filter(isSingleItem)
     .flatMap(i => Array(Math.max(0, i.quantity)).fill({ name: i.name, price: i.price, imageUrl: i.imageUrl || null, isFree: false }))
     .map(u => ({ ...u }))
     .sort((a, b) => b.price - a.price)

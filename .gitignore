@@ -24,3 +24,6 @@ npm-debug.log*
 test-results/
 playwright-report/
 e2e/.run-state*.json
+
+# Local reference material (menu images, notes) — not part of the site
+docs/

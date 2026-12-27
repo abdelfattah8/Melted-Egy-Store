@@ -11,6 +11,9 @@ import { faCookieBite, faLayerGroup, faCakeCandles, faMugHot, faIceCream } from 
  * allowsFlavors: plain products may list flavors; bites can be created in this
  *                category (a bite's customer picks one flavor).
  * allowsExtras:  products/bites in this category may offer paid extras.
+ * Optional (see toCategory for the defaults): description, imageUrl, imagePath,
+ * pricingMode, flavorLabel, minPerFlavor, leadTimeDays, orderMode, displayStyle —
+ * used by catering-style categories, see src/utils/packages.js.
  */
 export const DEFAULT_CATEGORIES = [
   { slug: 'cookies',    name: 'Cookies',    order: 0, visible: true, allowsFlavors: true,  allowsExtras: true, boxMode: 'mix' },
@@ -20,6 +23,10 @@ export const DEFAULT_CATEGORIES = [
 ]
 
 export const CATEGORY_NAME_MAX = 40
+export const CATEGORY_DESC_MAX = 200
+export const FLAVOR_LABEL_MAX  = 20
+export const MIN_PER_FLAVOR_MAX = 1000
+export const LEAD_TIME_MAX     = 60
 export const SLUG_PATTERN      = /^[a-z0-9]+(-[a-z0-9]+)*$/
 
 const ICONS = { cookies: faCookieBite, brownies: faLayerGroup, cheesecake: faCakeCandles, tiramisu: faMugHot }
@@ -50,6 +57,15 @@ export function toCategory(d) {
     allowsFlavors: d.allowsFlavors === true,
     allowsExtras:  d.allowsExtras === true,
     boxMode:       d.boxMode === 'single' ? 'single' : 'mix',
+    description:   d.description || '',
+    imageUrl:      d.imageUrl || '',
+    imagePath:     d.imagePath || '',
+    pricingMode:   d.pricingMode === 'packages' ? 'packages' : 'unit',      // unit | packages
+    flavorLabel:   d.flavorLabel || 'Flavor',                               // e.g. "Topping"
+    minPerFlavor:  d.minPerFlavor > 0 ? d.minPerFlavor : null,              // packages only
+    leadTimeDays:  d.leadTimeDays > 0 ? d.leadTimeDays : null,
+    orderMode:     d.orderMode === 'whatsapp' ? 'whatsapp' : 'cart',        // cart | whatsapp
+    displayStyle:  d.displayStyle === 'menu' ? 'menu' : 'cards',            // cards | menu
   }
 }
 
@@ -87,7 +103,8 @@ export function hasAllowedItems(box) {
 /** From `products`, the items a customer can put in `box` now: plain, visible, in stock. */
 export function availableBoxItems(box, products, map) {
   const cat = box.boxCategory || box.category
-  if (!isCategoryVisible(cat, map)) return []
+  // Products sold by package can't go in a box
+  if (!isCategoryVisible(cat, map) || map?.[cat]?.pricingMode === 'packages') return []
   return products.filter(p =>
     !p.type && p.category === cat && p.available !== false &&
     (typeof p.stock !== 'number' || p.stock > 0) &&
@@ -103,5 +120,10 @@ export function validateCategory(c) {
   if (!c.slug) errs.slug = 'Slug is required'
   else if (c.slug.length > CATEGORY_NAME_MAX || !SLUG_PATTERN.test(c.slug)) errs.slug = 'Use lowercase letters, numbers and single dashes only'
   if (!['mix', 'single'].includes(c.boxMode)) errs.boxMode = 'Choose a box mode'
+  if ((c.description || '').length > CATEGORY_DESC_MAX) errs.description = `Description must be ${CATEGORY_DESC_MAX} characters or fewer`
+  if ((c.flavorLabel || '').length > FLAVOR_LABEL_MAX) errs.flavorLabel = `Use ${FLAVOR_LABEL_MAX} characters or fewer`
+  const badInt = (v, max) => v !== null && (!Number.isInteger(v) || v < 1 || v > max)
+  if (badInt(c.minPerFlavor ?? null, MIN_PER_FLAVOR_MAX)) errs.minPerFlavor = `Whole number from 1 to ${MIN_PER_FLAVOR_MAX}, or empty`
+  if (badInt(c.leadTimeDays ?? null, LEAD_TIME_MAX)) errs.leadTimeDays = `Whole number from 1 to ${LEAD_TIME_MAX}, or empty`
   return errs
 }

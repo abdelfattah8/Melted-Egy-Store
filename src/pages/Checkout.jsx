@@ -9,11 +9,13 @@ import { db, storage } from '../firebase/config.jsx'
 import { useAuth } from '../context/AuthContext.jsx'
 import { useCart, cartLineKey, itemUnitPrice } from '../context/CartContext.jsx'
 import SEO from '../components/SEO.jsx'
-import { calcDeposit, REMAINING_METHOD_LABELS, DELIVERY_FEE_NOTE } from '../utils/orderFormat.js'
+import PackageDetails from '../components/PackageDetails.jsx'
+import { calcDeposit, REMAINING_METHOD_LABELS, DELIVERY_FEE_NOTE, formatScheduleDate } from '../utils/orderFormat.js'
 import { normalizeEgyptPhone, isValidEgyptPhone, PHONE_ERROR } from '../utils/phone.js'
 import { getSettings } from '../utils/firestoreCache.js'
-import { loadCategories } from '../hooks/useCatalog.js'
-import { categoryMap, hasAllowedItems, isCategoryVisible } from '../utils/categories.js'
+import { loadCategories, useCategories } from '../hooks/useCatalog.js'
+import { categoryMap, hasAllowedItems, isCategoryVisible, toCategory } from '../utils/categories.js'
+import { earliestDate, isWhatsappCategory, leadTimeOf, leadTimeText, packageFlavorIds, packageLimitError, packagesOf, splitError } from '../utils/packages.js'
 
 // Limits mirrored from firestore.rules (validNewOrder) so customers get a clear message
 // instead of a generic rules rejection.
@@ -98,6 +100,7 @@ async function toReceiptJpeg(file, maxWidth = 1600) {
   }
 }
 
+const nowMs = () => Date.now()
 const sleep = ms => new Promise(res => setTimeout(res, ms))
 
 // Map Firebase Storage error codes to clear, specific user-facing messages.
@@ -141,6 +144,11 @@ export default function Checkout() {
     email:   userData?.email   || currentUser?.email || '',
     address: userData?.address || '',
   })
+
+  // Some categories (catering) need notice: the delivery date becomes required
+  const { map: categoriesBySlug } = useCategories()
+  const leadTime = leadTimeOf(cartItems, categoriesBySlug)
+  const minDate  = leadTime.days ? earliestDate(leadTime.days) : getTomorrowStr()
 
   // Promo and offer are mutually exclusive — applying one removes the other.
   const effectiveDiscount = appliedPromo ? promoDiscount : offerDiscount
@@ -247,12 +255,19 @@ export default function Checkout() {
       toast.error(`An order can have up to ${MAX_ORDER_LINES} different items. Please split it into two orders, or contact us on WhatsApp.`, { duration: 7000 })
       return
     }
+    const packageLimit = packageLimitError(cartItems)
+    if (packageLimit) { toast.error(packageLimit, { duration: 7000 }); return }
+    if (leadTime.days && (!deliveryDate || deliveryDate < minDate)) {
+      setFormErrors({ deliveryDate: `${leadTimeText(leadTime)} — choose ${formatScheduleDate(minDate)} or later` })
+      toast.error(deliveryDate ? `${leadTimeText(leadTime)} — please choose a later date` : 'Please choose your delivery date')
+      return
+    }
     if (!depositFile) { toast.error('Please upload your deposit transfer receipt'); return }
 
     // Client-side cooldown (guests + signed-in). Signed-in customers are also limited by
     // Firestore rules (users/{uid}.lastOrderAt); App Check covers scripted abuse.
     const last = Number(localStorage.getItem(LAST_ORDER_KEY) || 0)
-    const waitMs = last + ORDER_COOLDOWN_MS - Date.now()
+    const waitMs = last + ORDER_COOLDOWN_MS - nowMs()
     if (waitMs > 0) { toast.error(`Please wait ${Math.ceil(waitMs / 1000)} seconds before placing another order`); return }
 
     setLoading(true)
@@ -277,7 +292,7 @@ export default function Checkout() {
     //
     // IMPORTANT: the customer must NOT call getDownloadURL() — reading deposits/ is
     // admin-only. We persist the storage PATH and the admin panel resolves the URL.
-    const paymentProofPath = `deposits/${newOrderRef.id}/proof_${Date.now()}.jpg`
+    const paymentProofPath = `deposits/${newOrderRef.id}/proof_${nowMs()}.jpg`
     const customerEmail    = checked.email.toLowerCase().trim()
 
     try {
@@ -297,14 +312,66 @@ export default function Checkout() {
           }
         })
 
+        const reject = msg => { throw Object.assign(new Error('ITEM_ERROR'), { isItemError: true, itemMsg: msg }) }
+
+        // A deleted product has no real price any more — never fall back to the page's
+        const missing = cartItems.find(i => !docMap[i.id])
+        if (missing) reject(`"${missing.name}" is no longer available. Please remove it from your cart.`)
+
+        // Categories, read fresh (not from the 10-minute cache): notice period, WhatsApp-only
+        // sections and package rules. Without category docs the built-in defaults apply.
+        const catSlugs = [...new Set(cartItems.map(i => docMap[i.id].category).filter(Boolean))]
+        const catSnaps = await Promise.all(catSlugs.map(slug => txn.get(doc(db, 'categories', slug)).catch(err => {
+          if (err?.code === 'permission-denied') return null   // categories rules not published yet
+          throw err
+        })))
+        const liveCats = Object.fromEntries(catSlugs.map((slug, k) =>
+          [slug, catSnaps[k]?.exists() ? toCategory({ id: slug, ...catSnaps[k].data() }) : catMap[slug]]))
+        const catOfLine = i => liveCats[docMap[i.id].category]
+
+        const whatsappItem = cartItems.find(i => isWhatsappCategory(catOfLine(i)))
+        if (whatsappItem) reject(`"${whatsappItem.name}" can only be ordered on WhatsApp. Please remove it from your cart.`)
+        const hiddenNow = cartItems.find(i => catOfLine(i)?.visible === false)
+        if (hiddenNow) reject(`"${hiddenNow.name}" is no longer available. Please remove it from your cart.`)
+
+        const liveLead = leadTimeOf(cartItems.map(i => ({ category: docMap[i.id].category })), liveCats)
+        if (liveLead.days && (!deliveryDate || deliveryDate < earliestDate(liveLead.days))) {
+          reject(`${leadTimeText(liveLead)}. Please choose ${formatScheduleDate(earliestDate(liveLead.days))} or later as your delivery date.`)
+        }
+
+        // Packages: price, size and flavors come from the product document — the cart only
+        // says WHICH package and how it's split. (firestore.rules checks all of this again.)
+        const packageLines = cartItems.filter(i => i.type === 'package')
+        const flavorIds    = [...new Set(packageLines.flatMap(i => Object.keys(i.split || {})))]
+        const flavorSnaps  = await Promise.all(flavorIds.map(id => txn.get(doc(db, 'flavors', id))))
+        const flavorDocs   = Object.fromEntries(flavorSnaps.map((s, k) => [flavorIds[k], s.exists() && s.data().active !== false ? s.data() : null]))
+        const packageById  = new Map()   // cart line → verified package fields
+        for (const line of cartItems) {
+          const product  = docMap[line.id]
+          const category = catOfLine(line)
+          const sellsPackages = !product.type && category?.pricingMode === 'packages'
+          if (sellsPackages !== (line.type === 'package')) reject(`"${line.name}" has changed. Please remove it from your cart and add it again.`)
+          if (!sellsPackages) continue
+          const index = packagesOf(product).findIndex(r => r.id === line.package?.id)
+          const row   = packagesOf(product)[index]
+          if (!row || row.quantity !== line.package.quantity || product.available === false) {
+            reject(`"${line.name}" (${line.package?.label}) is no longer available. Please remove it from your cart and choose again.`)
+          }
+          const allowedIds = packageFlavorIds(product, category)
+          const wrong = splitError(line.split, { allowedIds: allowedIds.filter(id => !(id in flavorDocs) || flavorDocs[id]), category, packageQty: row.quantity })
+          if (wrong) reject(`"${line.name}" (${row.label}): ${wrong}. Please remove it from your cart and choose again.`)
+          const split = line.split || {}
+          packageById.set(line, {
+            type: 'package', price: row.price, category: product.category,
+            package: { id: row.id, label: row.label, quantity: row.quantity, index },
+            split, flavorNames: Object.fromEntries(Object.keys(split).map(id => [id, flavorDocs[id].name])), flavorLabel: category.flavorLabel,
+          })
+        }
+
         // Boxes: every chosen item must still be allowed in that box. New boxes carry
         // allowedProductIds; boxes saved before that allow any plain product of their
         // category, so for those the chosen products are read and checked too.
         const boxLines     = cartItems.filter(i => i.type === 'box')
-        const missingBox   = boxLines.find(i => !docMap[i.id])
-        if (missingBox) {
-          throw Object.assign(new Error('BOX_ERROR'), { isBoxError: true, boxMsg: `"${missingBox.name}" is no longer available. Please remove it from your cart.` })
-        }
         const isOldBox     = d => !hasAllowedItems(d)
         const oldChoiceIds = [...new Set(boxLines.filter(i => isOldBox(docMap[i.id])).flatMap(i => (i.boxChoices || []).map(c => c.id)))]
         const choiceSnaps  = await Promise.all(oldChoiceIds.map(id => txn.get(doc(db, 'products', id))))
@@ -316,10 +383,7 @@ export default function Checkout() {
             ? !(choiceDocs[c.id] && !choiceDocs[c.id].type && choiceDocs[c.id].category === boxCat)
             : !boxDoc.allowedProductIds.includes(c.id))
           if (bad) {
-            throw Object.assign(new Error('BOX_ERROR'), {
-              isBoxError: true,
-              boxMsg: `"${bad.name}" can no longer be chosen for "${line.name}". Please remove the box and build it again.`,
-            })
+            reject(`"${bad.name}" can no longer be chosen for "${line.name}". Please remove the box and build it again.`)
           }
         }
 
@@ -358,14 +422,18 @@ export default function Checkout() {
           if (typeof stockMap[id] === 'number') stockClaims[id] = Math.min(qtyById[id], 100)
         }
 
-        const verifiedItems    = cartItems.map(i => {
-          const base = { id: i.id, name: i.name, price: priceMap[i.id] ?? i.price, quantity: Math.min(i.quantity, stockMap[i.id] ?? 100), category: i.category }
+        // Package lines go first: the rules check the first `packageLines` items as packages
+        const orderedLines     = [...packageLines, ...cartItems.filter(i => i.type !== 'package')]
+        const verifiedItems    = orderedLines.map(i => {
+          const base = { id: i.id, name: i.name, price: priceMap[i.id], quantity: Math.min(i.quantity, stockMap[i.id] ?? 100), category: i.category }
+          if (i.type === 'package') return { ...base, ...packageById.get(i) }
           if (i.type === 'box') { base.type = 'box'; base.boxChoices = i.boxChoices || [] }
           else if (i.type === 'bite') {
             base.type = 'bite'
             base.pieceCount = i.pieceCount ?? null
             // Customer-chosen flavor (informational, no price impact)
             if (i.flavor) base.flavor = { id: i.flavor.id, name: i.flavor.name }
+            if (i.flavor && i.flavorLabel && i.flavorLabel !== 'Flavor') base.flavorLabel = i.flavorLabel
           }
           const verifiedExtras = (i.extras || [])
             .filter(e => extrasMap[e.id])
@@ -434,6 +502,8 @@ export default function Checkout() {
           // How much stock this order takes per product — Firestore rules allow a
           // customer's stock decrement only up to this claim, and only in this transaction.
           stockClaims,
+          // Only on orders with packages, checked by the rules through checks/packages below
+          ...(packageLines.length ? { packageLines: packageLines.length } : {}),
         }
 
         // Verified totals + discount details for the confirmation screen (display only)
@@ -442,9 +512,12 @@ export default function Checkout() {
           subtotal: orderData.subtotal, deliveryFee: orderData.deliveryFee, deliveryFeeStatus: orderData.deliveryFeeStatus,
           discountAmount: orderData.discountAmount,
           appliedPromo: orderData.appliedPromo, appliedOffer: orderData.appliedOffer,
+          items: orderData.items, deliveryDate: orderData.deliveryDate,
         }
 
         txn.set(newOrderRef, orderData)
+        // Its rule validates every package line against the real product and category
+        if (packageLines.length) txn.set(doc(newOrderRef, 'checks', 'packages'), {})
 
         // Append customer email to usedBy — atomic with order creation, enforces one-use-per-email.
         // lastOrderId lets the rules verify this redemption belongs to the new order.
@@ -462,7 +535,7 @@ export default function Checkout() {
     } catch (err) {
       if (err.isStockError) stockErrors.forEach(msg => toast.error(msg, { duration: 5000 }))
       else if (err.isPromoError) { removePromo(); toast.error(err.promoMsg, { duration: 5000 }) }
-      else if (err.isBoxError) toast.error(err.boxMsg, { duration: 7000 })
+      else if (err.isItemError) toast.error(err.itemMsg, { duration: 7000 })
       else if (err?.code === 'permission-denied') {
         console.error('Order rejected by security rules:', err)
         toast.error('We couldn’t place this order. If you just placed one, please wait a minute and try again — or contact us on WhatsApp.', { duration: 7000 })
@@ -473,7 +546,7 @@ export default function Checkout() {
     }
 
     // Order exists → upload the receipt to the path stored on it (retry a few times).
-    localStorage.setItem(LAST_ORDER_KEY, String(Date.now()))
+    localStorage.setItem(LAST_ORDER_KEY, String(nowMs()))
     let receiptUploaded = false
     for (let attempt = 1; attempt <= 3 && !receiptUploaded; attempt++) {
       try {
@@ -562,9 +635,15 @@ export default function Checkout() {
               <label>Leave this field empty<input type="text" name="website" tabIndex={-1} autoComplete="off" value={honeypot} onChange={e => setHoneypot(e.target.value)} /></label>
             </div>
             <div className="form-group" style={{ marginTop: 16 }}>
-              <label className="form-label">Preferred Delivery Date <span style={{ fontWeight: 400, color: 'var(--text-light)' }}>(optional)</span></label>
-              <input type="date" min={getTomorrowStr()} value={deliveryDate} onChange={e => setDeliveryDate(e.target.value)} style={{ maxWidth: 220 }} />
-              {deliveryDate && <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>We'll do our best to deliver on your chosen date.</p>}
+              <label className="form-label">{leadTime.days ? 'Delivery Date' : 'Preferred Delivery Date'} <span style={{ fontWeight: 400, color: 'var(--text-light)' }}>{leadTime.days ? '(required)' : '(optional)'}</span></label>
+              <input type="date" min={minDate} value={deliveryDate} onChange={e => { setDeliveryDate(e.target.value); setFormErrors(prev => ({ ...prev, deliveryDate: '' })) }} className={formErrors.deliveryDate ? 'error' : ''} style={{ maxWidth: 220 }} />
+              <FieldError errors={formErrors} name="deliveryDate" />
+              {leadTime.days > 0 && !formErrors.deliveryDate && (
+                <p style={{ fontSize: 13, color: 'var(--brown)', fontWeight: 600, marginTop: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <FontAwesomeIcon icon={faClock} style={{ fontSize: 13 }} /> {leadTimeText(leadTime)} — earliest: {formatScheduleDate(minDate)}
+                </p>
+              )}
+              {deliveryDate && !leadTime.days && <p style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>We'll do our best to deliver on your chosen date.</p>}
             </div>
             <div className="form-group" style={{ marginTop: 16 }}>
               <label className="form-label">Order Notes <span style={{ fontWeight: 400, color: 'var(--text-light)' }}>(optional)</span></label>
@@ -752,9 +831,10 @@ export default function Checkout() {
                       {item.boxChoices.map(c => c.quantity > 1 ? `${c.name} ×${c.quantity}` : c.name).join(' · ')}
                     </div>
                   )}
+                  <PackageDetails item={item} />
                   {item.flavor && (
                     <div style={{ fontSize: 12, color: 'var(--brown)', marginTop: 3, lineHeight: 1.5, fontWeight: 600 }}>
-                      Flavor: {item.flavor.name}
+                      {item.flavorLabel || 'Flavor'}: {item.flavor.name}
                     </div>
                   )}
                   {item.extras?.length > 0 && (

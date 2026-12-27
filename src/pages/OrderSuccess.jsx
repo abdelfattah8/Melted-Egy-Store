@@ -5,7 +5,8 @@ import { faClock, faCircleCheck, faBagShopping, faTruck, faTriangleExclamation }
 import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
 import { getSettings } from '../utils/firestoreCache.js'
 import { useAuth } from '../context/AuthContext.jsx'
-import { REMAINING_METHOD_LABELS, SCHEDULE_PENDING_TEXT, DELIVERY_FEE_PENDING_TEXT, hasDeferredDelivery } from '../utils/orderFormat.js'
+import { REMAINING_METHOD_LABELS, SCHEDULE_PENDING_TEXT, DELIVERY_FEE_PENDING_TEXT, hasDeferredDelivery, formatScheduleDate } from '../utils/orderFormat.js'
+import PackageDetails from '../components/PackageDetails.jsx'
 import OrderDiscountLines from '../components/OrderDiscountLines.jsx'
 
 export default function OrderSuccess() {
@@ -78,6 +79,20 @@ export default function OrderSuccess() {
           <div style={{ marginTop: 18, padding: '12px 16px', background: '#FFF3E0', border: '1px solid #FFCC80', borderRadius: 'var(--radius-sm)', color: '#E65100', fontSize: 14, fontWeight: 600, textAlign: 'left', display: 'flex', gap: 8, alignItems: 'flex-start' }}>
             <FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 16, marginTop: 2 }} />
             <span>Your order was placed, but your deposit receipt didn’t upload. Please send the transfer screenshot to us on WhatsApp with your order ID #{shortId}.</span>
+          </div>
+        )}
+        {/* Package orders: repeat what was ordered, with the flavor split and the date */}
+        {state?.items?.some(i => i.type === 'package') && (
+          <div style={{ marginTop: 20, padding: '14px 18px', background: 'var(--cream)', borderRadius: 'var(--radius-sm)', textAlign: 'left', maxWidth: 380, marginLeft: 'auto', marginRight: 'auto' }}>
+            {state.items.map((item, i) => (
+              <div key={i} style={{ padding: '4px 0' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, fontSize: 14 }}>
+                  <span>{item.name} × {item.quantity}</span><span>{item.price * item.quantity} EGP</span>
+                </div>
+                <PackageDetails item={item} />
+              </div>
+            ))}
+            {state.deliveryDate && <div style={{ fontSize: 13, color: 'var(--text-light)', marginTop: 6 }}>Requested date: {formatScheduleDate(state.deliveryDate)}</div>}
           </div>
         )}
         {hasBreakdown && (

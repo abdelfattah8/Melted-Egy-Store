@@ -7,6 +7,7 @@ import { getOfferProductIds, getOfferGiftProductIds } from '../utils/offerUtils.
 import BoxBuilderModal from './BoxBuilderModal.jsx'
 import { loadCategories } from '../hooks/useCatalog.js'
 import { categoryMap, isCategoryVisible } from '../utils/categories.js'
+import { isUnitCartProduct } from '../utils/packages.js'
 
 function effectivePrice(p) {
   return p.onSale && p.salePrice && p.salePrice < p.price ? p.salePrice : p.price
@@ -18,10 +19,11 @@ function getRequiredCount(offer) {
   return 0
 }
 
-// Products of a hidden category are never offered to customers
+// Products of a hidden category are never offered to customers; neither are products
+// sold by package or only through WhatsApp (they can't be added as single units)
 async function visibleOnly(list) {
   const catMap = categoryMap((await loadCategories()).list)
-  return list.filter(p => isCategoryVisible(p.category, catMap))
+  return list.filter(p => isCategoryVisible(p.category, catMap) && isUnitCartProduct(p, catMap))
 }
 
 async function fetchByIds(ids) {

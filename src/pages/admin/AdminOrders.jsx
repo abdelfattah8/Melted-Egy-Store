@@ -6,6 +6,7 @@ import { faWhatsapp } from '@fortawesome/free-brands-svg-icons'
 import { ref, getDownloadURL } from 'firebase/storage'
 import { db, storage } from '../../firebase/config.jsx'
 import { InlineLoader } from '../../components/Loader.jsx'
+import PackageDetails from '../../components/PackageDetails.jsx'
 import OrderDiscountLines from '../../components/OrderDiscountLines.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
 import toast from 'react-hot-toast'
@@ -414,10 +415,11 @@ export default function AdminOrders() {
                     Box flavors: {item.boxChoices.map(c => c.quantity > 1 ? `${c.name} ×${c.quantity}` : c.name).join(' · ')}
                   </div>
                 )}
+                <PackageDetails item={item} />
                 {item.flavor && (
                   <div style={{ marginTop: 5 }}>
                     <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--brown-dark)', background: 'var(--cream)', border: '1px solid var(--border)', borderRadius: 50, padding: '2px 10px' }}>
-                      Flavor: {item.flavor.name}
+                      {item.flavorLabel || 'Flavor'}: {item.flavor.name}
                     </span>
                   </div>
                 )}

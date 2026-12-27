@@ -6,6 +6,7 @@ import { faCookieBite, faWandMagicSparkles, faMagnifyingGlass, faBoxOpen } from 
 import { db } from '../firebase/config.jsx'
 import { byDisplayOrder } from '../utils/displayOrder.js'
 import ProductCard from '../components/ProductCard.jsx'
+import CategoryMenu from '../components/CategoryMenu.jsx'
 import SearchBar from '../components/SearchBar.jsx'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
@@ -64,6 +65,8 @@ export default function Shop() {
   const visibleSlugs = visibleCats.map(c => c.slug)
   const { tab: activeCategory, sub: activeSub } = parseCat(searchParams.get('cat'), searchParams.get('sub'), visibleSlugs, catsLoading)
   const isCategoryTab = !FIXED_FIRST.some(t => t.key === activeCategory) && !TYPE_TABS.includes(activeCategory)
+  // A category can be shown as a menu list instead of cards (admin → Categories)
+  const menuCategory = isCategoryTab && catMap[activeCategory]?.displayStyle === 'menu' ? catMap[activeCategory] : null
   const TABS = [
     ...FIXED_FIRST,
     ...visibleCats.map(c => ({ key: c.slug, label: c.name, icon: categoryIcon(c.slug) })),
@@ -213,9 +216,13 @@ export default function Shop() {
               {filtered.length} result{filtered.length !== 1 ? 's' : ''} for "<strong>{searchQuery}</strong>"
             </p>
           )}
-          <div className="products-grid">
-            {filtered.map(p => <ProductCard key={p.id} product={p} boxUnavailable={soldOutBoxes.has(p.id)} />)}
-          </div>
+          {menuCategory ? (
+            <CategoryMenu category={menuCategory} products={filtered} unavailableIds={soldOutBoxes} />
+          ) : (
+            <div className="products-grid">
+              {filtered.map(p => <ProductCard key={p.id} product={p} boxUnavailable={soldOutBoxes.has(p.id)} />)}
+            </div>
+          )}
         </>
       )}
     </div>

@@ -335,7 +335,7 @@ export default function AdminOffers() {
                     Items the customer can choose as their free gift. Leave all unchecked to allow any item.
                   </p>
                   <ProductChecklist
-                    items={products.filter(p => p.type !== 'box')}
+                    items={products.filter(p => p.type !== 'box' && !p.packages?.length)}
                     selectedIds={form.giftProductIds}
                     onToggle={toggleId('giftProductIds')}
                     emptyText="No available items"
@@ -351,7 +351,7 @@ export default function AdminOffers() {
                     : 'Leave all unchecked to apply to every product.'}
                 </p>
                 <ProductChecklist
-                  items={isBogo ? products.filter(p => p.type !== 'box') : products}
+                  items={isBogo ? products.filter(p => p.type !== 'box' && !p.packages?.length) : products}
                   selectedIds={form.productIds}
                   onToggle={toggleId('productIds')}
                   emptyText="No available products"

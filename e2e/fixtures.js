@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { initializeApp, getApps } from 'firebase/app'
 import { getFirestore, collection, getDocs } from 'firebase/firestore'
 import { DEFAULT_CATEGORIES, toCategory, byCategoryOrder, categoryMap, isCategoryVisible, boxModeOf, availableBoxItems } from '../src/utils/categories.js'
+import { isUnitCartProduct } from '../src/utils/packages.js'
 
 function firebaseEnv() {
   return Object.fromEntries(
@@ -40,8 +41,9 @@ export function loadCatalog() {
       const catDocs    = await fetchAll('categories').catch(() => [])
       const categories = catDocs.length ? catDocs.map(toCategory).sort(byCategoryOrder) : DEFAULT_CATEGORIES
       const map        = categoryMap(categories)
-      // Specs only see what customers see: items of hidden categories are left out
-      return { products: products.filter(p => isCategoryVisible(p.category, map)), offers, promoCodes, extras, flavors, categories }
+      // Specs only see what customers can add to the cart one by one: items of hidden
+      // categories, catering packages and WhatsApp-only sections are left out
+      return { products: products.filter(p => isCategoryVisible(p.category, map) && isUnitCartProduct(p, map)), offers, promoCodes, extras, flavors, categories }
     })()
   }
   return catalogPromise

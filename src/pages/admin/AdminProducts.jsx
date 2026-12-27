@@ -8,14 +8,28 @@ import { byDisplayOrder } from '../../utils/displayOrder.js'
 import { InlineLoader } from '../../components/Loader.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
 import { DEFAULT_CATEGORIES, toCategory, byCategoryOrder, categoryMap, categoryIcon, categoryLabel, hasAllowedItems } from '../../utils/categories.js'
+import { flavorLabelOf, lowestPackagePrice, packagesOf } from '../../utils/packages.js'
 import toast from 'react-hot-toast'
 
-const EMPTY      = { name: '', description: '', price: '', category: 'cookies', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false, stock: '', flavorIds: [], extraIds: [] }
+const EMPTY      = { name: '', description: '', price: '', category: 'cookies', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false, stock: '', flavorIds: [], extraIds: [], packages: [] }
 const BOX_EMPTY  = { name: '', description: '', price: '', boxCategory: 'cookies', boxSize: '', allowedProductIds: [], stock: '', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false }
 const BITE_EMPTY = { name: '', description: '', price: '', biteCategory: 'cookies', pieceCount: '', contents: [], stock: '', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false, extraIds: [] }
 
 // Plain products of a category — the items a box of that category can contain
 const plainOf = (products, cat) => products.filter(p => !p.type && p.category === cat)
+
+// Package rows ("10 cups", 10 pieces, 950 EGP) of products in a "packages" category
+const newPackageRow  = () => ({ id: Math.random().toString(36).slice(2, 10), label: '', quantity: '', price: '' })
+const packageRowsFor = p => (packagesOf(p).length ? packagesOf(p).map(r => ({ ...r })) : [newPackageRow()])
+
+function validatePackages(form) {
+  const errs = validate({ ...form, price: 1, onSale: false })   // name + stock
+  const bad  = (form.packages || []).some(r =>
+    !r.label.trim() || !Number.isInteger(Number(r.quantity)) || Number(r.quantity) < 1 || Number(r.quantity) > 1000 || !(Number(r.price) > 0))
+  if (!form.packages?.length) errs.packages = 'Add at least one package'
+  else if (bad)               errs.packages = 'Every package needs a name, a whole number of pieces (1–1000) and a price'
+  return errs
+}
 
 // Unique storage path for a product image upload
 const imagePath = file => `products/${Date.now()}_${file.name.replace(/\s/g, '_')}`
@@ -119,7 +133,9 @@ export default function AdminProducts() {
   const catMap      = categoryMap(categories)
   const catOf       = slug => catMap[slug] || { slug, name: categoryLabel(slug, catMap), allowsFlavors: true, allowsExtras: true, boxMode: 'mix' }
   const firstSlug   = categories[0]?.slug || 'cookies'
-  const biteCats    = categories.filter(c => c.allowsFlavors)
+  // Boxes and bites are sold per item, so package categories aren't offered for them
+  const boxCats     = categories.filter(c => c.pricingMode !== 'packages')
+  const biteCats    = boxCats.filter(c => c.allowsFlavors)
   // Dropdown options: every category in admin order (+ the item's current one if it's unknown)
   const catOptions  = current => [...categories, ...(current && !catMap[current] ? [catOf(current)] : [])]
   const optionLabel = c => `${c.name}${c.visible === false ? ' (hidden)' : ''}`
@@ -144,12 +160,12 @@ export default function AdminProducts() {
   useEffect(() => { load(); loadCatalog() }, [])
 
   function openNewProduct() {
-    setFormType('product'); setEditing(null); setForm({ ...EMPTY, category: firstSlug })
+    setFormType('product'); setEditing(null); setForm({ ...EMPTY, category: firstSlug, packages: [newPackageRow()] })
     setImgFile(null); setImgPreview(''); setErrors({}); setUploadProgress(0); setModal(true)
   }
 
   function openNewBox() {
-    setFormType('box'); setEditing(null); setForm({ ...BOX_EMPTY, boxCategory: firstSlug })
+    setFormType('box'); setEditing(null); setForm({ ...BOX_EMPTY, boxCategory: boxCats[0]?.slug || firstSlug })
     setImgFile(null); setImgPreview(''); setErrors({}); setUploadProgress(0); setModal(true)
   }
 
@@ -182,7 +198,7 @@ export default function AdminProducts() {
       setForm(biteFormFrom(p))
     } else {
       setFormType('product')
-      setForm({ name: p.name, description: p.description || '', price: p.price, category: p.category, available: p.available, imageUrl: p.imageUrl || '', onSale: p.onSale || false, salePrice: p.salePrice || '', isNew: p.isNew || false, stock: p.stock ?? '', flavorIds: p.flavorIds || [], extraIds: p.extraIds || [] })
+      setForm({ name: p.name, description: p.description || '', price: p.price, category: p.category, available: p.available, imageUrl: p.imageUrl || '', onSale: p.onSale || false, salePrice: p.salePrice || '', isNew: p.isNew || false, stock: p.stock ?? '', flavorIds: p.flavorIds || [], extraIds: p.extraIds || [], packages: packageRowsFor(p) })
     }
     setImgFile(null); setImgPreview(p.imageUrl || ''); setErrors({}); setUploadProgress(0); setModal(true)
   }
@@ -208,7 +224,7 @@ export default function AdminProducts() {
   }
 
   async function handleSave() {
-    const errs = formType === 'box' ? validateBox(form, catOf(form.boxCategory).boxMode) : formType === 'bite' ? validateBite(form) : validate(form)
+    const errs = formType === 'box' ? validateBox(form, catOf(form.boxCategory).boxMode) : formType === 'bite' ? validateBite(form) : byPackage ? validatePackages(form) : validate(form)
     setErrors(errs)
     if (Object.keys(errs).length) return
     setSaving(true)
@@ -273,6 +289,11 @@ export default function AdminProducts() {
           extraIds:  catOf(form.category).allowsExtras  ? (form.extraIds  || []) : [],
           updatedAt: new Date(),
         }
+        if (byPackage) {
+          const packages = form.packages.map(r => ({ id: r.id, label: r.label.trim(), quantity: Number(r.quantity), price: Number(r.price) }))
+          // `price` = the cheapest package: used for sorting and "From … EGP"
+          Object.assign(data, { packages, price: lowestPackagePrice(packages), onSale: false, salePrice: null, extraIds: [] })
+        } else if (packagesOf(editing).length) data.packages = []   // moved to a per-item category
       }
 
       const typeLabel = formType === 'box' ? 'Box' : formType === 'bite' ? 'Bite' : 'Product'
@@ -359,7 +380,7 @@ export default function AdminProducts() {
         setForm(biteFormFrom(p, { onSale: true, salePrice: '' }))
       } else {
         setFormType('product')
-        setForm({ name: p.name, description: p.description || '', price: p.price, category: p.category, available: p.available, imageUrl: p.imageUrl || '', onSale: true, salePrice: '', isNew: p.isNew || false, stock: p.stock ?? '', flavorIds: p.flavorIds || [], extraIds: p.extraIds || [] })
+        setForm({ name: p.name, description: p.description || '', price: p.price, category: p.category, available: p.available, imageUrl: p.imageUrl || '', onSale: true, salePrice: '', isNew: p.isNew || false, stock: p.stock ?? '', flavorIds: p.flavorIds || [], extraIds: p.extraIds || [], packages: packageRowsFor(p) })
       }
       setImgFile(null); setImgPreview(p.imageUrl || ''); setErrors({}); setUploadProgress(0); setModal(true)
       toast('Set the sale price and save', { icon: <FontAwesomeIcon icon={faTag} style={{ fontSize: 16 }} /> })
@@ -375,7 +396,12 @@ export default function AdminProducts() {
 
   const isBoxCounting = catOf(form.boxCategory).boxMode === 'mix'
   // Which category's rules apply to the open form (flavors / extras pickers)
-  const formCat = catOf(formType === 'bite' ? form.biteCategory : form.category)
+  const formCat   = catOf(formType === 'bite' ? form.biteCategory : form.category)
+  const byPackage = formType === 'product' && formCat.pricingMode === 'packages'
+  const soldByPackage = p => !p.type && catMap[p.category]?.pricingMode === 'packages'
+  const setPackages = fn => { setForm(f => ({ ...f, packages: fn(f.packages || []) })); setErrors(prev => ({ ...prev, packages: '' })) }
+  const setPackage  = (i, k) => e => { const { value } = e.target; setPackages(rows => rows.map((r, j) => j === i ? { ...r, [k]: value } : r)) }
+  const movePackage = (i, dir) => setPackages(rows => { const next = [...rows]; [next[i], next[i + dir]] = [next[i + dir], next[i]]; return next })
 
   return (
     <>
@@ -465,7 +491,11 @@ export default function AdminProducts() {
                       {isBite && p.pieceCount && <span style={{ fontSize: 11, color: 'var(--text-light)', display: 'block' }}>{p.pieceCount} pcs</span>}
                     </td>
                     <td data-label="Price">
-                      {p.onSale && p.salePrice ? (
+                      {soldByPackage(p) ? (
+                        packagesOf(p).length
+                          ? packagesOf(p).map(r => <span key={r.id} style={{ display: 'block', fontSize: 12, whiteSpace: 'nowrap' }}>{r.label}: <strong style={{ color: 'var(--brown)' }}>{r.price} EGP</strong></span>)
+                          : <span style={{ fontSize: 12, fontWeight: 600, color: '#C62828' }}>Needs packages</span>
+                      ) : p.onSale && p.salePrice ? (
                         <div>
                           <span style={{ textDecoration: 'line-through', color: 'var(--text-light)', fontSize: 13 }}>{p.price} EGP</span>
                           <span style={{ color: '#e53935', fontWeight: 700, display: 'block' }}>{p.salePrice} EGP</span>
@@ -496,9 +526,9 @@ export default function AdminProducts() {
                     </td>
                     <td className="stack-full">
                       <button className="btn-icon" onClick={() => openEdit(p)} title="Edit"><FontAwesomeIcon icon={faPencil} style={{ fontSize: 15 }} /></button>
-                      <button className="btn-icon" onClick={() => toggleSale(p)} title={p.onSale ? 'Remove Sale' : 'Add Sale'} style={{ background: p.onSale ? '#FFF3E0' : '' }}>
+                      {!soldByPackage(p) && <button className="btn-icon" onClick={() => toggleSale(p)} title={p.onSale ? 'Remove Sale' : 'Add Sale'} style={{ background: p.onSale ? '#FFF3E0' : '' }}>
                         <FontAwesomeIcon icon={faTag} style={{ fontSize: 15 }} />
-                      </button>
+                      </button>}
                       <button className="btn-icon delete" onClick={() => handleDelete(p)} title="Delete"><FontAwesomeIcon icon={faTrash} style={{ fontSize: 15 }} /></button>
                     </td>
                   </tr>
@@ -555,7 +585,7 @@ export default function AdminProducts() {
                   <div className="form-group">
                     <label className="form-label">Box Category *</label>
                     <select value={form.boxCategory} onChange={setBoxCategory}>
-                      {catOptions(form.boxCategory).map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
+                      {catOptions(form.boxCategory).filter(c => c.slug === form.boxCategory || c.pricingMode !== 'packages').map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
                     </select>
                   </div>
                 </div>
@@ -668,18 +698,37 @@ export default function AdminProducts() {
                 </div>
               </>
             ) : (
-              <div className="form-row">
-                <div className="form-group">
+              <div className={byPackage ? '' : 'form-row'}>
+                {!byPackage && <div className="form-group">
                   <label className="form-label">Original Price (EGP) *</label>
                   <input type="number" placeholder="150" value={form.price} onChange={set('price')} min={1} className={errors.price ? 'error' : ''} />
                   {errors.price && <div className="field-error"><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> {errors.price}</div>}
-                </div>
+                </div>}
                 <div className="form-group">
                   <label className="form-label">Category *</label>
                   <select value={form.category} onChange={set('category')}>
                     {catOptions(form.category).map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
                   </select>
                 </div>
+                {byPackage && (
+                  <div className="form-group">
+                    <label className="form-label">Packages * <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>— shown to customers in this order</span></label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {(form.packages || []).map((r, i) => (
+                        <div key={r.id} className="package-row" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <input aria-label={`Package ${i + 1} name`} placeholder="e.g. 10 cups" maxLength={40} value={r.label} onChange={setPackage(i, 'label')} style={{ flex: 2, minWidth: 0, padding: '10px 12px' }} />
+                          <input aria-label={`Package ${i + 1} pieces`} type="number" placeholder="Pieces" min={1} step={1} value={r.quantity} onChange={setPackage(i, 'quantity')} style={{ flex: 1, minWidth: 0, padding: '10px 8px' }} />
+                          <input aria-label={`Package ${i + 1} price`} type="number" placeholder="EGP" min={1} value={r.price} onChange={setPackage(i, 'price')} style={{ flex: 1, minWidth: 0, padding: '10px 8px' }} />
+                          <button type="button" className="btn-icon" title="Move package up" disabled={i === 0} onClick={() => movePackage(i, -1)} style={{ padding: 4, opacity: i === 0 ? 0.25 : 1 }}><FontAwesomeIcon icon={faArrowUp} style={{ fontSize: 12 }} /></button>
+                          <button type="button" className="btn-icon" title="Move package down" disabled={i === form.packages.length - 1} onClick={() => movePackage(i, 1)} style={{ padding: 4, opacity: i === form.packages.length - 1 ? 0.25 : 1 }}><FontAwesomeIcon icon={faArrowDown} style={{ fontSize: 12 }} /></button>
+                          <button type="button" className="btn-icon delete" title="Remove package" disabled={form.packages.length === 1} onClick={() => setPackages(rows => rows.filter(x => x.id !== r.id))} style={{ padding: 4, opacity: form.packages.length === 1 ? 0.25 : 1 }}><FontAwesomeIcon icon={faTrash} style={{ fontSize: 12 }} /></button>
+                        </div>
+                      ))}
+                    </div>
+                    {errors.packages && <div className="field-error"><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> {errors.packages}</div>}
+                    <button type="button" className="btn btn-outline btn-sm" style={{ marginTop: 10 }} onClick={() => setPackages(rows => [...rows, newPackageRow()])}>+ Add package</button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -688,7 +737,7 @@ export default function AdminProducts() {
               <label className="form-label">Stock Quantity</label>
               <input type="number" placeholder="Leave empty for unlimited" value={form.stock} onChange={set('stock')} min={0} step={1} style={{ maxWidth: 220 }} className={errors.stock ? 'error' : ''} />
               {errors.stock && <div className="field-error"><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> {errors.stock}</div>}
-              <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>Set to 0 to mark as out of stock. Leave empty for unlimited.</div>
+              <div style={{ fontSize: 12, color: 'var(--text-light)', marginTop: 4 }}>{byPackage ? 'Counts packages sold, not pieces. ' : ''}Set to 0 to mark as out of stock. Leave empty for unlimited.</div>
             </div>
 
             {/* Flavors — plain products only (boxes have their own picker; bite customers
@@ -696,8 +745,8 @@ export default function AdminProducts() {
             {formType === 'product' && formCat.allowsFlavors && (
                 <div className="form-group">
                   <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <FontAwesomeIcon icon={faIceCream} style={{ fontSize: 13, color: 'var(--brown)' }} /> Flavors
-                    <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>— shown on the product card</span>
+                    <FontAwesomeIcon icon={faIceCream} style={{ fontSize: 13, color: 'var(--brown)' }} /> {flavorLabelOf(formCat)}s
+                    <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>{byPackage ? '— the customer splits the package between these; none ticked = no choice' : '— shown on the product card'}</span>
                   </label>
                   {allFlavors.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--text-light)' }}>No flavors yet — add them in the Flavors section first.</div>
@@ -718,7 +767,7 @@ export default function AdminProducts() {
             )}
 
             {/* Extras — products and bites, only when the category allows them */}
-            {formType !== 'box' && formCat.allowsExtras && (
+            {formType !== 'box' && !byPackage && formCat.allowsExtras && (
                 <div className="form-group">
                   <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <FontAwesomeIcon icon={faJarWheat} style={{ fontSize: 13, color: 'var(--brown)' }} /> Available Extras
@@ -742,8 +791,8 @@ export default function AdminProducts() {
                 </div>
             )}
 
-            {/* Sale toggle */}
-            <div style={{ background: form.onSale ? '#FFF8E7' : 'var(--cream)', borderRadius: 'var(--radius-sm)', padding: 18, marginBottom: 22, border: form.onSale ? '1.5px solid #FFD700' : '1.5px solid var(--border)' }}>
+            {/* Sale toggle (packages have their own prices) */}
+            {!byPackage && <div style={{ background: form.onSale ? '#FFF8E7' : 'var(--cream)', borderRadius: 'var(--radius-sm)', padding: 18, marginBottom: 22, border: form.onSale ? '1.5px solid #FFD700' : '1.5px solid var(--border)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: form.onSale ? 16 : 0 }}>
                 <div>
                   <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--brown-dark)', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -767,7 +816,7 @@ export default function AdminProducts() {
                   )}
                 </div>
               )}
-            </div>
+            </div>}
 
             {/* Shared: Image */}
             <div className="form-group">
