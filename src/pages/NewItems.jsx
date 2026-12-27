@@ -7,6 +7,8 @@ import { db } from '../firebase/config.jsx'
 import ProductCard from '../components/ProductCard.jsx'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { categoryMap, isCategoryVisible } from '../utils/categories.js'
 
 export default function NewItems() {
   const [products, setProducts] = useState([])
@@ -17,8 +19,10 @@ export default function NewItems() {
     async function load() {
       try {
         const q = query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(200))
-        const snap = await getDocs(q)
-        setProducts(snap.docs.map(d => ({ id: d.id, ...d.data() })))
+        const [snap, cats] = await Promise.all([getDocs(q), loadCategories()])
+        const catMap = categoryMap(cats.list)
+        // Products of a hidden category are not shown to customers
+        setProducts(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(p => isCategoryVisible(p.category, catMap)))
       } catch (err) { console.error(err) }
       setLoading(false)
     }

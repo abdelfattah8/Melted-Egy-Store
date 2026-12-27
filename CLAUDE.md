@@ -9,7 +9,7 @@ npm run dev       # Start dev server (Vite, port 5173, HMR enabled)
 npm run build     # Production build → dist/
 npm run preview   # Preview production build locally
 npm run lint      # ESLint (flat config, eslint.config.js)
-npm run test:rules  # Firestore + Storage security-rules tests on local emulators (needs Java 21+ and firebase-tools on PATH)
+npm run test:rules  # Firestore + Storage security-rules tests on local emulators (needs Java 25+ and firebase-tools on PATH)
 ```
 
 E2E tests (`e2e/`, Playwright) place REAL orders in production — run deliberately.
@@ -32,7 +32,7 @@ React Router v7. Three protection tiers:
 |------|-------|--------|
 | Public | none | `/`, `/shop`, `/new-items`, `/wishlist`, `/checkout`, `/order-success`, `/visa-payment`, `/login`, `/register` |
 | Protected | auth required | `/profile`, `/my-orders` |
-| Admin | auth + `isAdmin` | `/admin`, `/admin/products`, `/admin/orders`, `/admin/offers`, `/admin/settings` |
+| Admin | auth + `isAdmin` | `/admin`, `/admin/products`, `/admin/categories`, `/admin/orders`, `/admin/offers`, `/admin/settings` |
 
 `ProtectedRoute` (`src/components/ProtectedRoute.jsx`) checks both conditions and redirects accordingly.
 
@@ -44,6 +44,7 @@ React Router v7. Three protection tiers:
 | `orders` | owner or admin | anyone creates; admin updates |
 | `users` | self or admin | self (but `isAdmin` is immutable by users) |
 | `settings` | anyone | admin only |
+| `categories` | anyone | admin only (validated; doc id = slug) |
 | `flavors` | anyone | admin only |
 | `extras` | anyone | admin only |
 
@@ -51,14 +52,14 @@ Security rules are in `firestore.rules` and `storage.rules` — paste into the F
 
 **Checkout ↔ rules contract (keep in sync):** checkout is ONE transaction that creates the order and, in the same write, decrements stock (`stock` + `lastOrderId`, limited by the order's `stockClaims`), redeems a promo (`usedBy` + `lastOrderId`) and, for signed-in users, stamps `users/{uid}.lastOrderAt` (one order per minute). The order must have exactly the 22 fields listed in `validNewOrder()`; adding an order field requires a rules change. `total` = products after discounts (no delivery); `deliveryFee: null` + `deliveryFeeStatus: 'pending'` (admin later sets the fee + `'set'`), or `0` + `'free'` only with a real free-delivery offer. Orders without `deliveryFeeStatus` are pre-change orders whose `total` already includes delivery — render them as before (`hasDeferredDelivery()` in orderFormat.js). Max 20 cart lines per order (rules expression budget — see the PERFORMANCE NOTE in firestore.rules). The receipt is uploaded AFTER the order exists, always as JPEG, to the order's `paymentProofPath`.
 
-**Cost controls:** settings, active offers, flavors and extras are cached in sessionStorage for 10 min (`src/utils/firestoreCache.js`; admin pages call `invalidateCache()` after writes). List queries use `limit()`; admin orders paginate (50 per page) and counts use aggregation queries.
+**Cost controls:** settings, active offers, categories, flavors and extras are cached in sessionStorage for 10 min (`src/utils/firestoreCache.js`; admin pages call `invalidateCache()` after writes). List queries use `limit()`; admin orders paginate (50 per page) and counts use aggregation queries.
 
 **App Check:** reCAPTCHA Enterprise, initialised in `src/firebase/config.jsx` only when `VITE_RECAPTCHA_ENTERPRISE_SITE_KEY` is set. Security headers (CSP etc.) are in `vercel.json` — new third-party origins must be added to the CSP.
 
 ### Key Patterns
 
-- **Product categories:** `cookies`, `brownies`, `cheesecake`, `tiramisu`. The `Shop` page filters via `?cat=<category>` query param. `isNew: true` on a product surfaces it on `/new-items`.
-- **Item types (all in `products` collection):** plain products (`type` undefined, UI label "Products"), `type: 'box'` (customer picks flavors via BoxBuilderModal), `type: 'bite'` (cookies/brownies only, fixed `pieceCount`, optional `contents` limited to same-category products). Bites have NO admin-assigned flavors — the customer picks exactly ONE flavor (from the `flavors` collection) in ExtrasModal when adding to cart; the choice is stored as `flavor: {id, name}` on the cart line and order item. Box flavor pickers draw from plain products only (boxes and bites excluded). The shop "Products" tab shows plain products AND boxes; "Bites" and "Boxes" tabs filter by type.
+- **Product categories:** admin-managed in `/admin/categories` (Firestore `categories/{slug}`: name, slug, order, visible, allowsFlavors, allowsExtras, boxMode). Products store the slug in `category`. Never hardcode category lists — use `useCategories()` / `loadCategories()` (`src/hooks/useCatalog.js`) and the helpers in `src/utils/categories.js`. While the collection is empty or unreadable, `DEFAULT_CATEGORIES` (cookies, brownies, cheesecake, tiramisu) apply. Hidden categories hide their products too (`isCategoryVisible`). The `Shop` page filters via `?cat=<slug>`, and `?cat=bites|boxes&sub=<slug>`. `isNew: true` on a product surfaces it on `/new-items`.
+- **Item types (all in `products` collection):** plain products (`type` undefined, UI label "Products"), `type: 'box'` (customer picks flavors via BoxBuilderModal), `type: 'bite'` (only in categories with `allowsFlavors`, fixed `pieceCount`, optional `contents` limited to same-category products). Bites have NO admin-assigned flavors — the customer picks exactly ONE flavor (from the `flavors` collection) in ExtrasModal when adding to cart; the choice is stored as `flavor: {id, name}` on the cart line and order item. Boxes store `boxMode` (copied from the category on save: `mix` = fill `boxSize` pieces, `single` = pick one) and `allowedProductIds`; boxes saved before those fields existed allow every plain product of their category and infer the mode from `boxSize`. Checkout re-checks the choices inside the order transaction (client-side only — the rules don't inspect `boxChoices`). The shop "Products" tab shows plain products AND boxes; "Bites" and "Boxes" tabs filter by type.
 - **Order status flow:** `pending_payment` → `pending_approval` or `confirmed` → `preparing` → `delivered` / `cancelled`. Admin drives transitions from `/admin/orders`.
 - **Payment paths:** Cash on delivery (may require deposit transfer verification) or Visa via an external gateway (`/visa-payment`).
 - **Admin layout:** `/admin/*` routes render inside `AdminLayout.jsx` which provides the sidebar. Each admin sub-page fetches its own Firestore data independently.

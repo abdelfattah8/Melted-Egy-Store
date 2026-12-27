@@ -1,14 +1,35 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faXmark, faBoxOpen, faCircleCheck, faMinus, faPlus } from '@fortawesome/free-solid-svg-icons'
-import { collection, getDocs, query, where, limit } from 'firebase/firestore'
+import { faXmark, faBoxOpen, faCircleCheck, faMinus, faPlus, faCircleXmark } from '@fortawesome/free-solid-svg-icons'
+import { collection, getDocs, query, where, limit, documentId } from 'firebase/firestore'
 import { db } from '../firebase/config.jsx'
 import { useCart } from '../context/CartContext.jsx'
 import { InlineLoader } from './Loader.jsx'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { boxModeOf, categoryMap, hasAllowedItems, availableBoxItems } from '../utils/categories.js'
+import { byDisplayOrder } from '../utils/displayOrder.js'
 import toast from 'react-hot-toast'
 
-const COUNTING_CATS = ['cookies', 'brownies']
+// Items a customer can put in this box: the admin's allowedProductIds when set (new
+// boxes), otherwise every plain product of the box's category (boxes saved before that
+// field existed). Only visible, in-stock items of a visible category are offered.
+async function loadBoxItems(box, catMap) {
+  let items
+  if (hasAllowedItems(box)) {
+    const ids = box.allowedProductIds
+    const snaps = []
+    for (let i = 0; i < ids.length; i += 30) {
+      snaps.push(getDocs(query(collection(db, 'products'), where(documentId(), 'in', ids.slice(i, i + 30)))))
+    }
+    items = (await Promise.all(snaps)).flatMap(s => s.docs.map(d => ({ id: d.id, ...d.data() })))
+  } else {
+    const snap = await getDocs(query(collection(db, 'products'),
+      where('category', '==', box.boxCategory || box.category), where('available', '==', true), limit(200)))
+    items = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+  }
+  return availableBoxItems(box, items, catMap).sort(byDisplayOrder)
+}
 
 // `onAdded` (optional): called instead of `onClose` after the box is added to the cart —
 // lets the box_gift offer flow advance to the free-gift step. Cancel always calls `onClose`.
@@ -24,33 +45,41 @@ export default function BoxBuilderModal({ box, onClose, onAdded }) {
     return map
   })
 
-  const isCounting    = COUNTING_CATS.includes(box.category)
+  const isCounting    = boxModeOf(box) === 'mix'
   const boxSize       = box.boxSize || 0
+  // Only one allowed item → it's pre-filled; the customer just adds the box to the cart
+  const onlyItem      = !loading && flavors.length === 1 ? flavors[0] : null
+  const unavailable   = !loading && (flavors.length === 0 || (isCounting && boxSize < 1))
   // Respect an active sale — same as ProductCard does for bites
   const onSale        = box.onSale && box.salePrice && box.salePrice < box.price
   const activePrice   = onSale ? box.salePrice : box.price
   const totalSelected = Object.values(choices).reduce((s, v) => s + v, 0)
   const remaining     = isCounting ? boxSize - totalSelected : (totalSelected === 1 ? 0 : 1)
-  const canAdd        = isCounting ? totalSelected === boxSize : totalSelected === 1
+  const canAdd        = !unavailable && (isCounting ? totalSelected === boxSize : totalSelected === 1)
 
   useEffect(() => {
+    let cancelled = false
     async function load() {
       try {
-        const snap = await getDocs(
-          query(collection(db, 'products'),
-            where('category', '==', box.category),
-            where('available', '==', true),
-            limit(200))
-        )
-        // Box flavors come from plain products only — boxes and bites are excluded
-        setFlavors(
-          snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(p => p.type !== 'box' && p.type !== 'bite')
-        )
-      } catch (err) { console.error('Failed to load flavors', err) }
-      setLoading(false)
+        const cats  = await loadCategories()
+        const items = await loadBoxItems(box, categoryMap(cats.list))
+        if (cancelled) return
+        setFlavors(items)
+        setChoices(prev => {
+          // Exactly one item on offer: fill the box with it
+          if (items.length === 1) return { [items[0].id]: isCounting ? boxSize : 1 }
+          // Drop earlier picks (box already in the cart) that are no longer offered,
+          // or that no longer fit because the admin changed the box
+          const kept  = Object.fromEntries(Object.entries(prev).filter(([id]) => items.some(f => f.id === id)))
+          const total = Object.values(kept).reduce((s, v) => s + v, 0)
+          return total <= (isCounting ? boxSize : 1) ? kept : {}
+        })
+      } catch (err) { console.error('Failed to load box items', err) }
+      if (!cancelled) setLoading(false)
     }
     load()
-  }, [box.category])
+    return () => { cancelled = true }
+  }, [box.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function handleFlavor(id, delta) {
     if (!isCounting) {
@@ -99,12 +128,16 @@ export default function BoxBuilderModal({ box, onClose, onAdded }) {
           </div>
 
           <p className="bbm-instruction">
-            {isCounting
-              ? `Choose exactly ${boxSize} pieces — you can pick more than one of the same flavor`
-              : 'Pick your flavor for this box'}
+            {unavailable
+              ? 'This box is currently unavailable'
+              : onlyItem
+                ? (isCounting ? `This box comes with ${boxSize} × ${onlyItem.name} — just add it to your cart` : `This box comes with ${onlyItem.name} — just add it to your cart`)
+                : isCounting
+                  ? `Choose exactly ${boxSize} pieces — you can pick more than one of the same flavor`
+                  : 'Pick your flavor for this box'}
           </p>
 
-          {isCounting && (
+          {isCounting && !unavailable && (
             <div className="bbm-progress">
               <div className="bbm-progress-labels">
                 <span className="bbm-progress-count">{totalSelected} / {boxSize} pieces</span>
@@ -132,8 +165,10 @@ export default function BoxBuilderModal({ box, onClose, onAdded }) {
         <div className="bbm-body">
           {loading ? (
             <InlineLoader text="Loading flavors..." />
-          ) : flavors.length === 0 ? (
-            <p className="bbm-empty">No flavors available in this category yet.</p>
+          ) : unavailable ? (
+            <p className="bbm-empty" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, color: '#e53935', fontWeight: 600 }}>
+              <FontAwesomeIcon icon={faCircleXmark} /> Currently unavailable — please check back soon.
+            </p>
           ) : (
             <div className="bbm-grid">
               {flavors.map(f => {
@@ -221,7 +256,9 @@ export default function BoxBuilderModal({ box, onClose, onAdded }) {
             >
               {canAdd
                 ? <><FontAwesomeIcon icon={faBoxOpen} style={{ fontSize: 14 }} /> Add to Cart</>
-                : isCounting
+                : unavailable
+                  ? 'Currently unavailable'
+                  : isCounting
                   ? `Select ${remaining} more`
                   : 'Pick a flavor'
               }

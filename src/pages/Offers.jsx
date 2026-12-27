@@ -8,6 +8,8 @@ import { db } from '../firebase/config.jsx'
 import { getOfferProductIds, offerRequiresSelection } from '../utils/offerUtils.js'
 import { useCart } from '../context/CartContext.jsx'
 import OfferPickerModal from '../components/OfferPickerModal.jsx'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { categoryMap, isCategoryVisible } from '../utils/categories.js'
 import SEO from '../components/SEO.jsx'
 import toast from 'react-hot-toast'
 
@@ -39,9 +41,11 @@ export default function Offers() {
         for (let i = 0; i < ids.length; i += 30) {
           batches.push(getDocs(query(collection(db, 'products'), where(documentId(), 'in', ids.slice(i, i + 30)))))
         }
-        const prodSnaps = await Promise.all(batches)
+        const [prodSnaps, cats] = await Promise.all([Promise.all(batches), loadCategories()])
+        const catMap = categoryMap(cats.list)
         setOffers(activeOffers)
-        setProducts(prodSnaps.flatMap(snap => snap.docs.map(d => ({ id: d.id, ...d.data() }))))
+        // Products of a hidden category are not shown to customers
+        setProducts(prodSnaps.flatMap(snap => snap.docs.map(d => ({ id: d.id, ...d.data() }))).filter(p => isCategoryVisible(p.category, catMap)))
       } catch (err) { console.error('Offers load failed:', err) }
       setLoading(false)
     }

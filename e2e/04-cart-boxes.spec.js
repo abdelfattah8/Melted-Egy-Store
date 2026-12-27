@@ -7,7 +7,7 @@ import { loadCatalog, countingBox, singleFlavorBox, effectivePrice } from './fix
 test('build a multi-flavor box (piece counter)', async ({ page }) => {
   const catalog = await loadCatalog()
   const box = countingBox(catalog)
-  test.skip(!box, 'No cookies/brownies box with selectable flavors in the live catalog')
+  test.skip(!box, 'No multi-piece box with 2+ available items in the live catalog')
   const size  = box.boxSize
   const price = effectivePrice(box)
 
@@ -54,10 +54,10 @@ test('build a multi-flavor box (piece counter)', async ({ page }) => {
   })
 })
 
-test('single-flavor box (cheesecake/tiramisu behavior)', async ({ page }) => {
+test('single-item box (customer picks exactly one)', async ({ page }) => {
   const catalog = await loadCatalog()
   const box = singleFlavorBox(catalog)
-  test.skip(!box, 'No cheesecake/tiramisu box exists in the catalog — needs manual check once one is added')
+  test.skip(!box, 'No single-choice box with 2+ available items in the catalog — needs manual check once one is added')
 
   await page.goto('/shop?cat=boxes')
   await clearCartStorage(page)

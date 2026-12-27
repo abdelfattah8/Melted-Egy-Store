@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { clearCartStorage, escapeRegex } from './helpers.js'
-import { loadCatalog, activeOffer, plainProducts, effectivePrice } from './fixtures.js'
+import { loadCatalog, activeOffer, plainProducts, effectivePrice, boxItems } from './fixtures.js'
+import { boxModeOf } from '../src/utils/categories.js'
 
 /** OFFERS: BOGO (boxes excluded) and Buy-Box-Get-Item-Free with FREE gift verification. */
 
@@ -69,10 +70,10 @@ test('Buy Box Get Item Free: box → flavors → free item', async ({ page }) =>
   const eligibleIds = offerEligibleIds(offer)
   const boxes = catalog.products.filter(p =>
     p.type === 'box' && p.available !== false &&
-    ['cookies', 'brownies'].includes(p.category) && (p.boxSize ?? 0) >= 2 &&
+    boxModeOf(p) === 'mix' && (p.boxSize ?? 0) >= 2 &&
     (eligibleIds.length === 0 || eligibleIds.includes(p.id)) &&
     // its flavor picker must have something to pick
-    catalog.products.some(f => !f.type && f.available !== false && f.category === p.category)
+    boxItems(p, catalog).length >= 2
   )
   test.skip(boxes.length === 0, 'The box_gift offer has no eligible multi-piece box')
   const box = boxes[0]

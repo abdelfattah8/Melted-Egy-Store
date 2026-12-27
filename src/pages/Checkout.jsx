@@ -12,6 +12,8 @@ import SEO from '../components/SEO.jsx'
 import { calcDeposit, REMAINING_METHOD_LABELS, DELIVERY_FEE_NOTE } from '../utils/orderFormat.js'
 import { normalizeEgyptPhone, isValidEgyptPhone, PHONE_ERROR } from '../utils/phone.js'
 import { getSettings } from '../utils/firestoreCache.js'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { categoryMap, hasAllowedItems, isCategoryVisible } from '../utils/categories.js'
 
 // Limits mirrored from firestore.rules (validNewOrder) so customers get a clear message
 // instead of a generic rules rejection.
@@ -254,6 +256,16 @@ export default function Checkout() {
     if (waitMs > 0) { toast.error(`Please wait ${Math.ceil(waitMs / 1000)} seconds before placing another order`); return }
 
     setLoading(true)
+
+    // Items of a category the admin has hidden can't be ordered
+    const catMap = categoryMap((await loadCategories()).list)
+    const hiddenItem = cartItems.find(i => !isCategoryVisible(i.category, catMap))
+    if (hiddenItem) {
+      toast.error(`"${hiddenItem.name}" is no longer available — please remove it from your cart`, { duration: 6000 })
+      setLoading(false)
+      return
+    }
+
     const allIds = [...new Set([...cartItems.map(i => i.id), ...(appliedOffer?.selectedItems || []).map(s => s.id)])]
     const newOrderRef = doc(collection(db, 'orders'))
     let stockErrors = []
@@ -273,15 +285,43 @@ export default function Checkout() {
         stockErrors = []
         const priceMap = {}
         const stockMap = {}
+        const docMap   = {}
 
         const snaps = await Promise.all(allIds.map(id => txn.get(doc(db, 'products', id))))
         snaps.forEach((snap, i) => {
           if (snap.exists()) {
+            docMap[allIds[i]]   = snap.data()
             priceMap[allIds[i]] = effectivePrice(snap.data())
             const s = snap.data().stock
             if (typeof s === 'number') stockMap[allIds[i]] = s
           }
         })
+
+        // Boxes: every chosen item must still be allowed in that box. New boxes carry
+        // allowedProductIds; boxes saved before that allow any plain product of their
+        // category, so for those the chosen products are read and checked too.
+        const boxLines     = cartItems.filter(i => i.type === 'box')
+        const missingBox   = boxLines.find(i => !docMap[i.id])
+        if (missingBox) {
+          throw Object.assign(new Error('BOX_ERROR'), { isBoxError: true, boxMsg: `"${missingBox.name}" is no longer available. Please remove it from your cart.` })
+        }
+        const isOldBox     = d => !hasAllowedItems(d)
+        const oldChoiceIds = [...new Set(boxLines.filter(i => isOldBox(docMap[i.id])).flatMap(i => (i.boxChoices || []).map(c => c.id)))]
+        const choiceSnaps  = await Promise.all(oldChoiceIds.map(id => txn.get(doc(db, 'products', id))))
+        const choiceDocs   = Object.fromEntries(choiceSnaps.map((s, k) => [oldChoiceIds[k], s.exists() ? s.data() : null]))
+        for (const line of boxLines) {
+          const boxDoc = docMap[line.id]
+          const boxCat = boxDoc.boxCategory || boxDoc.category
+          const bad = (line.boxChoices || []).find(c => isOldBox(boxDoc)
+            ? !(choiceDocs[c.id] && !choiceDocs[c.id].type && choiceDocs[c.id].category === boxCat)
+            : !boxDoc.allowedProductIds.includes(c.id))
+          if (bad) {
+            throw Object.assign(new Error('BOX_ERROR'), {
+              isBoxError: true,
+              boxMsg: `"${bad.name}" can no longer be chosen for "${line.name}". Please remove the box and build it again.`,
+            })
+          }
+        }
 
         // CRITICAL: re-fetch the extras' real prices from Firestore — never trust the
         // client-sent extra prices. Deleted or deactivated extras are silently dropped.
@@ -422,6 +462,7 @@ export default function Checkout() {
     } catch (err) {
       if (err.isStockError) stockErrors.forEach(msg => toast.error(msg, { duration: 5000 }))
       else if (err.isPromoError) { removePromo(); toast.error(err.promoMsg, { duration: 5000 }) }
+      else if (err.isBoxError) toast.error(err.boxMsg, { duration: 7000 })
       else if (err?.code === 'permission-denied') {
         console.error('Order rejected by security rules:', err)
         toast.error('We couldn’t place this order. If you just placed one, please wait a minute and try again — or contact us on WhatsApp.', { duration: 7000 })

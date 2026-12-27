@@ -229,7 +229,65 @@ test('admin can do everything', async () => {
   await assertSucceeds(upload(admin, 'offers/123_banner.png', 'image/png'))
 })
 
+const cat = (slug, over = {}) => ({ name: 'Cupcakes', slug, order: 4, visible: true, allowsFlavors: true, allowsExtras: false, boxMode: 'mix', ...over })
+
+test('categories: public read; admin creates (with timestamps), edits, hides, reorders and deletes', async () => {
+  const a = adminDb()
+  await assertSucceeds(setDoc(doc(a, 'categories/cookies'), { ...cat('cookies', { name: 'Cookies', order: 0 }), createdAt: serverTimestamp(), updatedAt: serverTimestamp() }))
+  await assertSucceeds(setDoc(doc(a, 'categories/ice-cream-2'), cat('ice-cream-2', { name: 'x'.repeat(40), boxMode: 'single' })))
+  await assertSucceeds(updateDoc(doc(a, 'categories/cookies'), { visible: false, updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(doc(a, 'categories/cookies'), { order: 1 }))
+  for (const db of [guestDb(), userDb('alice')]) {
+    await assertSucceeds(getDocs(collection(db, 'categories')))
+    await assertSucceeds(getDoc(doc(db, 'categories/cookies')))
+  }
+  await assertSucceeds(deleteDoc(doc(a, 'categories/cookies')))
+})
+
+test('box product with allowedProductIds: admin saves it, and an order for that box succeeds', async () => {
+  await assertSucceeds(setDoc(doc(adminDb(), 'products/box2'), { type: 'box', name: 'One Item Box', price: 300, category: 'cookies', boxCategory: 'cookies', boxMode: 'mix', boxSize: 6, allowedProductIds: ['p1'], available: true, stock: null }))
+  const id = newId()
+  const box = { id: 'box2', name: 'One Item Box', price: 300, quantity: 1, category: 'cookies', type: 'box', boxChoices: [{ id: 'p1', name: 'Cookie', quantity: 6, imageUrl: '' }] }
+  await assertSucceeds(placeOrder(guestDb(), id, makeOrder(id, { items: [box], stockClaims: {} }), { stock: {} }))
+})
+
 // ════════════════════════ BLOCKED: attacks ════════════════════════
+
+test('ATTACK: non-admin writes a category', async () => {
+  await assertSucceeds(setDoc(doc(adminDb(), 'categories/cookies'), cat('cookies')))
+  for (const db of [guestDb(), userDb('alice')]) {
+    await assertFails(setDoc(doc(db, 'categories/evil'), cat('evil')))
+    await assertFails(updateDoc(doc(db, 'categories/cookies'), { visible: false }))
+    await assertFails(deleteDoc(doc(db, 'categories/cookies')))
+  }
+})
+
+test('categories: invalid documents are rejected even for the admin', async () => {
+  const bad = {
+    'name too long':      cat('c', { name: 'x'.repeat(41) }),
+    'empty name':         cat('c', { name: '' }),
+    'name not a string':  cat('c', { name: 5 }),
+    'slug is not the id': cat('other'),
+    'visible not a bool': cat('c', { visible: 'yes' }),
+    'flavors not a bool': cat('c', { allowsFlavors: 1 }),
+    'extras not a bool':  cat('c', { allowsExtras: null }),
+    'unknown boxMode':    cat('c', { boxMode: 'many' }),
+    'order not an int':   cat('c', { order: 1.5 }),
+    'unknown field':      cat('c', { hacked: true }),
+  }
+  for (const [label, data] of Object.entries(bad)) {
+    try { await assertFails(setDoc(doc(adminDb(), 'categories/c'), data)) }
+    catch { throw new Error(`"${label}" was allowed`) }
+  }
+  for (const slug of ['Cookies', 'ice cream', 'ice_cream', '-cookies', 'cookies-', 'a--b', 'كوكيز', 'x'.repeat(41)]) {
+    try { await assertFails(setDoc(doc(adminDb(), 'categories', slug), cat(slug))) }
+    catch { throw new Error(`slug "${slug}" was allowed`) }
+  }
+  const { boxMode: _omit, ...missing } = cat('c')
+  await assertFails(setDoc(doc(adminDb(), 'categories/c'), missing))
+  await assertSucceeds(setDoc(doc(adminDb(), 'categories/c'), cat('c')))
+  await assertFails(updateDoc(doc(adminDb(), 'categories/c'), { slug: 'renamed' }))   // slug is permanent
+})
 
 test('ATTACK: self-made admin (create with isAdmin:true, or flip it later)', async () => {
   await assertFails(setDoc(doc(userDb('mallory'), 'users/mallory'), { name: 'M', email: 'm@x.com', isAdmin: true }))

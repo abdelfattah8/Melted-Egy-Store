@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { initializeApp, getApps } from 'firebase/app'
 import { getFirestore, collection, getDocs } from 'firebase/firestore'
+import { DEFAULT_CATEGORIES, toCategory, byCategoryOrder, categoryMap, isCategoryVisible, boxModeOf, availableBoxItems } from '../src/utils/categories.js'
 
 function firebaseEnv() {
   return Object.fromEntries(
@@ -35,10 +36,23 @@ export function loadCatalog() {
       const [products, offers, promoCodes, extras, flavors] = await Promise.all([
         fetchAll('products'), fetchAll('offers'), fetchAll('promoCodes'), fetchAll('extras'), fetchAll('flavors'),
       ])
-      return { products, offers, promoCodes, extras, flavors }
+      // Same rule as the site: the default four until the collection has (readable) docs
+      const catDocs    = await fetchAll('categories').catch(() => [])
+      const categories = catDocs.length ? catDocs.map(toCategory).sort(byCategoryOrder) : DEFAULT_CATEGORIES
+      const map        = categoryMap(categories)
+      // Specs only see what customers see: items of hidden categories are left out
+      return { products: products.filter(p => isCategoryVisible(p.category, map)), offers, promoCodes, extras, flavors, categories }
     })()
   }
   return catalogPromise
+}
+
+/** Visible categories in shop-tab order. */
+export function visibleCategories(catalog) { return catalog.categories.filter(c => c.visible) }
+
+/** Items the box builder will offer for this box. */
+export function boxItems(box, catalog) {
+  return availableBoxItems(box, catalog.products, categoryMap(catalog.categories))
 }
 
 export function effectivePrice(p) {
@@ -81,21 +95,21 @@ export function depositProduct(catalog) {
   return list.length ? list[list.length - 1] : null
 }
 
-/** A multi-piece (counting) box whose category has plain products to pick as flavors. */
+/** A 'mix' box that offers at least two items to pick from. */
 export function countingBox(catalog) {
   return catalog.products.find(p =>
     p.type === 'box' && p.available !== false && inStock(p) &&
-    ['cookies', 'brownies'].includes(p.category) && (p.boxSize ?? 0) >= 2 &&
+    boxModeOf(p) === 'mix' && (p.boxSize ?? 0) >= 2 &&
     nameIsUnique(p, catalog.products) &&
-    catalog.products.some(f => isPlain(f) && f.category === p.category)
+    boxItems(p, catalog).length >= 2   // one-item boxes come pre-filled
   ) || null
 }
 
-/** A single-flavor box (cheesecake/tiramisu behavior). */
+/** A 'single' box (the customer picks exactly one item) with a real choice to make. */
 export function singleFlavorBox(catalog) {
   return catalog.products.find(p =>
     p.type === 'box' && p.available !== false && inStock(p) &&
-    ['cheesecake', 'tiramisu'].includes(p.category) && nameIsUnique(p, catalog.products)
+    boxModeOf(p) === 'single' && boxItems(p, catalog).length >= 2 && nameIsUnique(p, catalog.products)
   ) || null
 }
 

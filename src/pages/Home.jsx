@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
 import { faTruck, faCookieBite, faHeart, faStar, faCamera, faGift, faWandMagicSparkles, faBagShopping, faBoxesPacking ,faHandHoldingHeart,faTruckFast} from '@fortawesome/free-solid-svg-icons'
@@ -6,7 +6,6 @@ import ourStory from '../assets/brand/our-story.jpg'
 import baker1 from '../assets/brand/cookies-home.jpeg'
 import baker3 from '../assets/brand/cheesecake-home.jpeg'
 import baker4 from '../assets/brand/tiramisu-home.jpg'
-import choco2 from '../assets/brand/download (2).png'
 // import choco2 from '../assets/brand/choco-banner-2.jpg'
 import catBrownies from '../assets/brand/brownies-home.jpeg'
 import secBites from '../assets/brand/bites-sec.jpeg'
@@ -14,8 +13,11 @@ import secBites from '../assets/brand/bites-sec.jpeg'
 // in; it's overlaid once as .hero-slogan so it can never duplicate at any crop/aspect ratio.
 import chocoHeroBg from '../assets/brand/choco-hero-bg.jpg'
 import meltedSlogan from '../assets/brand/melted-slogan-hero.png'
-import packaging1 from '../assets/brand/packaging-1.jpg'
-import packaging2 from '../assets/brand/packaging-2.jpg'
+// HIDDEN FOR NOW — Elegant Packaging section, restore by uncommenting (see the render below)
+// import ElegantPackagingSection from '../components/home/ElegantPackagingSection.jsx'
+import Reveal from '../components/Reveal.jsx'
+import { useCategories, loadCategories } from '../hooks/useCatalog.js'
+import { categoryIcon, isCategoryVisible } from '../utils/categories.js'
 import { collection, getDocs, query, where, limit } from 'firebase/firestore'
 import { getActiveOffers } from '../utils/firestoreCache.js'
 import { db } from '../firebase/config.jsx'
@@ -43,33 +45,6 @@ const LOCAL_BUSINESS_SCHEMA = {
   ],
 }
 
-function useInView(threshold = 0.12) {
-  const ref = useRef(null)
-  const [visible, setVisible] = useState(false)
-  useEffect(() => {
-    const obs = new IntersectionObserver(([e]) => {
-      if (e.isIntersecting) { setVisible(true); obs.disconnect() }
-    }, { threshold })
-    if (ref.current) obs.observe(ref.current)
-    return () => obs.disconnect()
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  return [ref, visible]
-}
-
-function Reveal({ children, delay = 0, style = {}, className = '' }) {
-  const [ref, visible] = useInView()
-  return (
-    <div ref={ref} className={className} style={{
-      opacity: visible ? 1 : 0,
-      transform: visible ? 'translateY(0)' : 'translateY(28px)',
-      transition: `opacity 0.65s ease ${delay}s, transform 0.65s ease ${delay}s`,
-      ...style,
-    }}>
-      {children}
-    </div>
-  )
-}
-
 const requiresSelection = offerRequiresSelection
 
 function ProductSkeleton() {
@@ -93,13 +68,26 @@ const deliveryItems = [
   { icon: faBoxesPacking, title: 'Elegant Packaging',  sub: 'Perfect for gifting' },
 ]
 
-const categories = [
+// Curated photo + copy for the original categories. Which cards show, and in what
+// order, comes from the admin-managed categories (visible ones only). A category the
+// admin adds later gets a plain card with its icon; a renamed one shows its new name.
+const CATEGORY_CARDS = [
   { cat: 'cookies',    img: baker1,      imgAlt: 'Handcrafted Melted cookies',            name: 'Cookies',    desc: 'Warm, soft and freshly baked cookies with rich fillings and irresistibly gooey centers' },
   { cat: 'brownies',   img: catBrownies, imgAlt: 'Melted signature fudgy brownies',        name: 'Brownies',   desc: 'Rich fudgy brownies with a crackly top and intense chocolate flavor filled with creamy milk chocolate' },
   { cat: 'cheesecake', img: baker3,      imgAlt: 'Melted creamy cheesecake',               name: 'New York Cheesecake', desc: 'Creamy, rich and perfectly baked New York cheesecake with a velvety cream cheese filling and a buttery biscuit base finished with your favorite toppings' },
   { cat: 'tiramisu',   img: baker4,      imgAlt: 'Melted classic tiramisu with espresso',  name: 'Tiramisu',   desc: 'Authentic Italian tiramisu layered with coffe-soaked ladyfingers, silky mascarpone filling, and rich cocoa powder' },
-  { cat: 'bites',      img: secBites,    imgAlt: 'Melted handcrafted bite-sized treats',   name: 'Bites',      desc: 'Handcrafted bite-sized treats with rich flavors, premium ingredients, and irresistible texture in every bite' },
 ]
+const CARD_DEFAULT_NAMES = { cookies: 'Cookies', brownies: 'Brownies', cheesecake: 'Cheesecake', tiramisu: 'Tiramisu' }
+const BITES_CARD = { cat: 'bites', img: secBites, imgAlt: 'Melted handcrafted bite-sized treats', name: 'Bites', desc: 'Handcrafted bite-sized treats with rich flavors, premium ingredients, and irresistible texture in every bite' }
+
+function homeCategoryCards(visibleCategories) {
+  const cards = visibleCategories.map(c => {
+    const curated = CATEGORY_CARDS.find(x => x.cat === c.slug)
+    if (curated) return c.name === CARD_DEFAULT_NAMES[c.slug] ? curated : { ...curated, name: c.name }
+    return { cat: c.slug, img: null, icon: categoryIcon(c.slug), imgAlt: c.name, name: c.name, desc: `Discover our handcrafted ${c.name.toLowerCase()}` }
+  })
+  return [...cards, BITES_CARD]
+}
 
 const whyItems = [
   { icon: faHandHoldingHeart, title: 'Handcrafted',    desc: 'Every item made by hand with care' },
@@ -116,14 +104,16 @@ export default function Home() {
   const [activeOffer, setActiveOffer] = useState(null)
   const navigate = useNavigate()
   const { applyOffer, addToCart } = useCart()
+  const { visible: visibleCategories, map: catMap } = useCategories()
 
   useEffect(() => {
     async function load() {
       try {
         const [featSnap, newSnap, offerSnap] = await Promise.all([
-          getDocs(query(collection(db, 'products'), where('available', '==', true), limit(4))),
-          getDocs(query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(4))),
+          getDocs(query(collection(db, 'products'), where('available', '==', true), limit(8))),
+          getDocs(query(collection(db, 'products'), where('available', '==', true), where('isNew', '==', true), limit(8))),
           getActiveOffers(),
+          loadCategories(),   // so hidden products never flash
         ])
         setFeatured(featSnap.docs.map(d => ({ id: d.id, ...d.data() })))
         setNewItems(newSnap.docs.map(d => ({ id: d.id, ...d.data() })))
@@ -133,6 +123,10 @@ export default function Home() {
     }
     load()
   }, [])
+
+  // Products of a hidden category are not shown to customers
+  const shownFeatured = featured.filter(p => isCategoryVisible(p.category, catMap)).slice(0, 4)
+  const shownNew      = newItems.filter(p => isCategoryVisible(p.category, catMap)).slice(0, 4)
 
   function handleOfferClick(offer) {
     if (requiresSelection(offer)) {
@@ -280,7 +274,7 @@ export default function Home() {
       </div>
 
       {/* ── NEW ITEMS ── */}
-      {newItems.length > 0 && (
+      {shownNew.length > 0 && (
         <section className="section" style={{ background: 'var(--cream-dark)' }}>
           <Reveal style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 40, flexWrap: 'wrap', gap: 12 }}>
             <div>
@@ -293,7 +287,7 @@ export default function Home() {
             <button className="btn btn-outline btn-sm" onClick={() => navigate('/new-items')}>View All New →</button>
           </Reveal>
           <div className="products-grid">
-            {newItems.map((p, i) => <Reveal key={p.id} delay={i * 0.1}><ProductCard product={p} /></Reveal>)}
+            {shownNew.map((p, i) => <Reveal key={p.id} delay={i * 0.1}><ProductCard product={p} /></Reveal>)}
           </div>
         </section>
       )}
@@ -366,7 +360,7 @@ export default function Home() {
           <p className="section-sub" style={{ marginBottom: 0 }}>From rich brownies to creamy cheesecake — discover your favourite</p>
         </Reveal>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 24, maxWidth: 1100, margin: '0 auto' }}>
-          {categories.map(({ cat, img, imgAlt, name, desc }, i) => (
+          {homeCategoryCards(visibleCategories).map(({ cat, img, icon, imgAlt, name, desc }, i) => (
             <Reveal key={cat} delay={i * 0.1} style={{ height: '100%' }}>
               <div
                 onClick={() => navigate(`/shop?cat=${cat}`)}
@@ -401,18 +395,24 @@ export default function Home() {
               >
                 {/* Photo — same fixed height on every card */}
                 <div style={{ overflow: 'hidden', height: 200, flexShrink: 0 }}>
-                  <img
-                    src={img}
-                    alt={imgAlt}
-                    loading="lazy"
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      objectFit: 'cover',
-                      display: 'block',
-                      transition: 'transform 0.5s ease',
-                    }}
-                  />
+                  {img ? (
+                    <img
+                      src={img}
+                      alt={imgAlt}
+                      loading="lazy"
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'cover',
+                        display: 'block',
+                        transition: 'transform 0.5s ease',
+                      }}
+                    />
+                  ) : (
+                    <div role="img" aria-label={imgAlt} style={{ width: '100%', height: '100%', background: 'var(--cream)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <FontAwesomeIcon icon={icon} style={{ fontSize: 64, color: 'var(--brown-light)' }} />
+                    </div>
+                  )}
                 </div>
                 {/* Text — fills the remaining height; the Shop link pins to the bottom */}
                 <div style={{ padding: '20px 22px 24px', display: 'flex', flexDirection: 'column', flex: 1 }}>
@@ -438,7 +438,7 @@ export default function Home() {
         <div className="products-grid">
           {loading
             ? Array.from({ length: 4 }).map((_, i) => <ProductSkeleton key={i} />)
-            : featured.map((p, i) => <Reveal key={p.id} delay={i * 0.1}><ProductCard product={p} /></Reveal>)
+            : shownFeatured.map((p, i) => <Reveal key={p.id} delay={i * 0.1}><ProductCard product={p} /></Reveal>)
           }
         </div>
         {!loading && (
@@ -448,130 +448,10 @@ export default function Home() {
         )}
       </section>
 
-      {/* ── ELEGANT PACKAGING ── */}
-      <section className="section" style={{ background: 'var(--white)' }}>
-        <Reveal style={{ textAlign: 'center', marginBottom: 56 }}>
-          <p className="section-label">Elegant Packaging</p>
-          <h2 className="section-title">Gift-Ready, Every Time</h2>
-          <p className="section-sub">
-            Every order arrives beautifully boxed in our signature Melted packaging — handcrafted, premium, and ready to gift straight from your door.
-          </p>
-        </Reveal>
-
-        {/* Main 3-column layout */}
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: 24,
-          maxWidth: 1100,
-          margin: '0 auto',
-        }}>
-          {/* packaging-1 photo */}
-          <Reveal>
-            <div
-              style={{
-                borderRadius: 'var(--radius)',
-                overflow: 'hidden',
-                boxShadow: 'var(--shadow)',
-                height: 400,
-                transition: 'box-shadow 0.3s ease',
-              }}
-              onMouseEnter={e => {
-                e.currentTarget.style.boxShadow = 'var(--shadow-hover)'
-                const im = e.currentTarget.querySelector('img')
-                if (im) im.style.transform = 'scale(1.05)'
-              }}
-              onMouseLeave={e => {
-                e.currentTarget.style.boxShadow = 'var(--shadow)'
-                const im = e.currentTarget.querySelector('img')
-                if (im) im.style.transform = ''
-              }}
-            >
-              <img
-                src={packaging1}
-                alt="Melted Egypt signature gift box packaging"
-                loading="lazy"
-                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', transition: 'transform 0.5s ease' }}
-              />
-            </div>
-          </Reveal>
-
-          {/* Copy card */}
-          <Reveal delay={0.15}>
-            <div style={{
-              background: 'var(--brown)',
-              borderRadius: 'var(--radius)',
-              padding: '44px 36px',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'center',
-              height: 400,
-            }}>
-              <p style={{ fontSize: 11, fontWeight: 700, letterSpacing: 3, color: 'var(--pink)', textTransform: 'uppercase', marginBottom: 16 }}>Premium Gifting</p>
-              <h3 style={{ fontFamily: "'Playfair Display',serif", color: 'white', fontSize: 26, lineHeight: 1.35, marginBottom: 18 }}>
-                Every box tells a story
-              </h3>
-              <p style={{ color: 'rgba(255,255,255,0.78)', fontSize: 15, lineHeight: 1.85, marginBottom: 28 }}>
-                Our gift boxes are designed to impress before the first bite. Sturdy, beautiful, and fully branded — Melted packaging turns every order into a memorable moment.
-              </p>
-              {/* <button
-                className="btn btn-pink"
-                onClick={() => navigate('/shop')}
-                style={{ alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: 8 }}
-              >
-                Shop Gifts <FontAwesomeIcon icon={faGift} style={{ fontSize: 14 }} />
-              </button> */}
-            </div>
-          </Reveal>
-
-          {/* packaging-2 photo */}
-          <Reveal delay={0.3}>
-            <div
-              style={{
-                borderRadius: 'var(--radius)',
-                overflow: 'hidden',
-                boxShadow: 'var(--shadow)',
-                height: 400,
-                transition: 'box-shadow 0.3s ease',
-              }}
-              onMouseEnter={e => {
-                e.currentTarget.style.boxShadow = 'var(--shadow-hover)'
-                const im = e.currentTarget.querySelector('img')
-                if (im) im.style.transform = 'scale(1.05)'
-              }}
-              onMouseLeave={e => {
-                e.currentTarget.style.boxShadow = 'var(--shadow)'
-                const im = e.currentTarget.querySelector('img')
-                if (im) im.style.transform = ''
-              }}
-            >
-              <img
-                src={packaging2}
-                alt="Melted Egypt premium cookie gift box"
-                loading="lazy"
-                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', transition: 'transform 0.5s ease' }}
-              />
-            </div>
-          </Reveal>
-        </div>
-
-        {/* cat-brownies branded accent strip */}
-        <Reveal delay={0.1} style={{ maxWidth: 1100, margin: '24px auto 0' }}>
-          <div style={{ borderRadius: 'var(--radius)', overflow: 'hidden', position: 'relative', height: 170, boxShadow: 'var(--shadow-sm)' }}>
-            <img
-              src={choco2}
-              alt="Melted Egypt branded brownies with signature tag"
-              loading="lazy"
-              style={{width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-            />
-            <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(to right, rgba(61,33,21,0.78) 0%, rgba(61,33,21,0.15) 55%, transparent 100%)' }} />
-            <div style={{ position: 'absolute', top: '50%', left: 36, transform: 'translateY(-50%)' }}>
-              <p style={{ color: 'var(--pink)', fontSize: 11, fontWeight: 700, letterSpacing: 3, textTransform: 'uppercase', marginBottom: 8 }}>Signature Touch</p>
-              <p style={{ color: 'white', fontFamily: "'Playfair Display',serif", fontSize: 20, fontStyle: 'italic' }}>Every detail, perfected.</p>
-            </div>
-          </div>
-        </Reveal>
-      </section>
+      {/* HIDDEN FOR NOW — Elegant Packaging section ("Gift-Ready, Every Time" + "Signature touch"
+          banner), restore by uncommenting the line below and its import at the top of this file.
+          The section lives unchanged in src/components/home/ElegantPackagingSection.jsx. */}
+      {/* <ElegantPackagingSection /> */}
 
       {/* ── WHY MELTED ── */}
       <section className="section" style={{ background: 'var(--brown)', color: 'white' }}>

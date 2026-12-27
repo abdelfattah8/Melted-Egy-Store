@@ -31,6 +31,7 @@ const AdminSettings    = lazy(() => import('./pages/admin/AdminSettings.jsx'))
 const AdminPromoCodes  = lazy(() => import('./pages/admin/AdminPromoCodes.jsx'))
 const AdminFlavors     = lazy(() => import('./pages/admin/AdminFlavors.jsx'))
 const AdminExtras      = lazy(() => import('./pages/admin/AdminExtras.jsx'))
+const AdminCategories  = lazy(() => import('./pages/admin/AdminCategories.jsx'))
 
 // Navbar and Footer are NOT inside Suspense — they render immediately and
 // never unmount during page transitions, so admin link and cart state are stable.
@@ -93,6 +94,7 @@ export default function App() {
                   <Route path="promo-codes" element={<AdminPromoCodes />} />
                   <Route path="flavors"  element={<AdminFlavors />} />
                   <Route path="extras"   element={<AdminExtras />} />
+                  <Route path="categories"   element={<AdminCategories />} />
                 </Route>
 
                 <Route path="*" element={<WithLayout><NotFound /></WithLayout>} />

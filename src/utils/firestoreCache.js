@@ -1,5 +1,5 @@
 // Small read cache for data that rarely changes (settings, active offers, flavors,
-// extras). Each visitor reads these once per 10 minutes per browser tab instead of on
+// extras, categories). Each visitor reads these once per 10 minutes per browser tab instead of on
 // every page view, which keeps Firestore reads (and the bill) flat under heavy traffic.
 //
 // Admin pages call invalidateCache() after saving, so the admin always sees fresh data.
@@ -7,6 +7,7 @@
 
 import { collection, doc, getDoc, getDocs, limit, query, where } from 'firebase/firestore'
 import { db } from '../firebase/config.jsx'
+import { DEFAULT_CATEGORIES, toCategory, byCategoryOrder } from './categories.js'
 
 const TTL_MS   = 10 * 60 * 1000
 const PREFIX   = 'melted_cache:'
@@ -68,4 +69,23 @@ export function getSmallCollection(name) {
     const snap = await getDocs(query(collection(db, name), limit(500)))
     return snap.docs.map(d => ({ id: d.id, ...d.data() }))
   })
+}
+
+/**
+ * Categories for the storefront, sorted by `order`: { list, isFallback }.
+ * Falls back to the original four categories when the collection is empty OR can't
+ * be read (e.g. before the categories rules are published), so the live site never
+ * breaks. A failed read is not cached — it's retried on the next page load.
+ */
+export async function getCategories() {
+  try {
+    const docs = await cached('collection/categories', async () => {
+      const snap = await getDocs(query(collection(db, 'categories'), limit(200)))
+      return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    })
+    if (docs.length) return { list: docs.map(toCategory).sort(byCategoryOrder), isFallback: false }
+  } catch (err) {
+    console.warn('Categories unavailable — using the default categories:', err?.code || err)
+  }
+  return { list: DEFAULT_CATEGORIES.map(c => ({ ...c })), isFallback: true }
 }

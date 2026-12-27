@@ -8,6 +8,8 @@ import { useWishlist } from '../context/WishlistContext.jsx'
 import ProductCard from '../components/ProductCard.jsx'
 import { InlineLoader } from '../components/Loader.jsx'
 import SEO from '../components/SEO.jsx'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { categoryMap, isCategoryVisible } from '../utils/categories.js'
 
 export default function Wishlist() {
   const { wishlist } = useWishlist()
@@ -25,9 +27,11 @@ export default function Wishlist() {
           const q = query(collection(db, 'products'), where(documentId(), 'in', batch))
           batches.push(getDocs(q))
         }
-        const results = await Promise.all(batches)
+        const [results, cats] = await Promise.all([Promise.all(batches), loadCategories()])
+        const catMap = categoryMap(cats.list)
         const all = results.flatMap(snap => snap.docs.map(d => ({ id: d.id, ...d.data() })))
-        setProducts(all)
+        // Products of a hidden category are not shown to customers
+        setProducts(all.filter(p => isCategoryVisible(p.category, catMap)))
       } catch (err) { console.error(err) }
       setLoading(false)
     }

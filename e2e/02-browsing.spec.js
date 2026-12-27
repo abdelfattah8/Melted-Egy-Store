@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { settleGrid } from './helpers.js'
-import { loadCatalog, plainProducts, countingBox, newItem, effectivePrice } from './fixtures.js'
+import { loadCatalog, plainProducts, countingBox, newItem, effectivePrice, visibleCategories } from './fixtures.js'
 
 /** BROWSING: home page, Shop main tabs + sub-filters — driven by the LIVE catalog. */
 
@@ -14,22 +14,24 @@ test('home page loads with hero and sections', async ({ page }) => {
   await expect(page).toHaveURL(/\/shop/)
 })
 
-test('shop tabs: flat row — All / New / Cookies / Brownies / Cheesecake / Tiramisu / Bites / Boxes', async ({ page }) => {
+test('shop tabs: All / New / <visible categories in order> / Bites / Boxes', async ({ page }) => {
   const catalog = await loadCatalog()
   const plains  = plainProducts(catalog)
   const box     = countingBox(catalog)
   test.skip(plains.length === 0, 'No plain products in the live catalog')
 
   const anyPlain  = plains[0]
-  const cookie    = plains.find(p => p.category === 'cookies')
-  const nonCookie = plains.find(p => p.category !== 'cookies')
+  // The first visible category that has a plain product drives the category-tab checks
+  const category  = visibleCategories(catalog).find(c => plains.some(p => p.category === c.slug))
+  const inCat     = plains.find(p => p.category === category?.slug)
+  const notInCat  = plains.find(p => p.category !== category?.slug)
 
   await page.goto('/shop')
 
   await test.step('single flat tab row in the exact order', async () => {
     await expect(page.locator('.category-tabs')).toHaveCount(1)
     await expect(page.locator('.category-tabs .category-tab')).toHaveText(
-      ['All', 'New', 'Cookies', 'Brownies', 'Cheesecake', 'Tiramisu', 'Bites', 'Boxes']
+      ['All', 'New', ...visibleCategories(catalog).map(c => c.name), 'Bites', 'Boxes']
     )
   })
 
@@ -55,18 +57,18 @@ test('shop tabs: flat row — All / New / Cookies / Brownies / Cheesecake / Tira
     }
   })
 
-  await test.step('Cookies tab shows cookie products (and cookie boxes), no bites', async () => {
-    if (!cookie) {
-      test.info().annotations.push({ type: 'skipped-step', description: 'No cookie products in the live catalog' })
+  await test.step('a category tab shows its products (and boxes), no bites', async () => {
+    if (!inCat) {
+      test.info().annotations.push({ type: 'skipped-step', description: 'No visible category with products in the live catalog' })
       return
     }
-    await page.getByRole('button', { name: 'Cookies', exact: true }).click()
-    await settleGrid(page, { absent: nonCookie?.name, present: cookie.name })
+    await page.locator('.category-tabs').getByRole('button', { name: category.name, exact: true }).click()
+    await settleGrid(page, { absent: notInCat?.name, present: inCat.name })
     const cats = page.locator('.product-card .product-card-category')
     const count = await cats.count()
     expect(count).toBeGreaterThan(0)
     for (let i = 0; i < count; i++) {
-      await expect(cats.nth(i)).toContainText('Cookies')
+      await expect(cats.nth(i)).toContainText(category.name)
     }
     // No bite cards inside a category tab
     await expect(page.locator('.product-card .product-card-category').filter({ hasText: 'Bite ·' })).toHaveCount(0)
@@ -77,8 +79,8 @@ test('shop tabs: flat row — All / New / Cookies / Brownies / Cheesecake / Tira
       test.info().annotations.push({ type: 'skipped-step', description: 'No counting box in the live catalog' })
       return
     }
-    const tabLabel = box.category === 'cookies' ? 'Cookies' : 'Brownies'
-    await page.getByRole('button', { name: tabLabel, exact: true }).click()
+    const tabLabel = catalog.categories.find(c => c.slug === box.category).name
+    await page.locator('.category-tabs').getByRole('button', { name: tabLabel, exact: true }).click()
     await settleGrid(page, { present: box.name })
     await expect(page.locator('.product-card').filter({ hasText: box.name })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Build Your Box' }).first()).toBeVisible()
@@ -87,7 +89,7 @@ test('shop tabs: flat row — All / New / Cookies / Brownies / Cheesecake / Tira
   await test.step('Bites tab shows only type:bite items', async () => {
     await page.getByRole('button', { name: 'Bites', exact: true }).click()
     // The grid may legitimately be empty until the admin adds bites
-    await settleGrid(page, { absent: cookie?.name || anyPlain.name, emptyOk: true })
+    await settleGrid(page, { absent: inCat?.name || anyPlain.name, emptyOk: true })
     const nonBite = page.locator('.product-card').filter({ hasNotText: 'Bite ·' })
     await expect(nonBite).toHaveCount(0)
   })
@@ -102,8 +104,19 @@ test('shop tabs: flat row — All / New / Cookies / Brownies / Cheesecake / Tira
     const cards = page.locator('.product-card')
     const count = await cards.count()
     expect(count).toBeGreaterThan(0)
-    // All box cards offer the box-builder flow
-    await expect(page.getByRole('button', { name: 'Build Your Box' })).toHaveCount(count)
+    // Every box card offers the box-builder flow, unless it's currently unavailable
+    const build = await page.getByRole('button', { name: 'Build Your Box' }).count()
+    const off   = await cards.filter({ hasText: 'Currently Unavailable' }).count()
+    expect(build + off).toBe(count)
+
+    // Category sub-filter — shown when the boxes span more than one category
+    const subs = page.locator('.shop-subtabs .category-tab')
+    if (await subs.count()) {
+      await subs.filter({ hasText: catalog.categories.find(c => c.slug === box.category).name }).click()
+      await expect(page).toHaveURL(new RegExp(`cat=boxes&sub=${box.category}`))
+      const other = catalog.products.find(p => p.type === 'box' && p.available !== false && p.category !== box.category)
+      await settleGrid(page, { absent: other?.name, present: box.name })
+    }
   })
 })
 

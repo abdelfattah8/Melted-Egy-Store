@@ -1,41 +1,48 @@
 import { useState } from 'react'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faHeart as faHeartSolid, faCircleXmark, faCookieBite, faMugHot, faCakeCandles, faLayerGroup, faUtensils, faWandMagicSparkles, faBoxOpen, faJarWheat } from '@fortawesome/free-solid-svg-icons'
+import { faHeart as faHeartSolid, faCircleXmark, faCookieBite, faWandMagicSparkles, faBoxOpen, faJarWheat } from '@fortawesome/free-solid-svg-icons'
 import BoxBuilderModal from './BoxBuilderModal.jsx'
 import ExtrasModal from './ExtrasModal.jsx'
-import { useFlavors } from '../hooks/useCatalog.js'
+import { useFlavors, useCategories } from '../hooks/useCatalog.js'
+import { categoryIcon, categoryLabel, boxModeOf } from '../utils/categories.js'
 
 const faHeartOutline = { prefix: 'far', iconName: 'heart', icon: [512, 512, [], 'f004', 'M378.9 80c-27.3 0-53 13.1-69 35.2l-34.4 47.6c-4.5 6.2-11.7 9.9-19.4 9.9s-14.9-3.7-19.4-9.9l-34.4-47.6c-16-22.1-41.7-35.2-69-35.2-47 0-85.1 38.1-85.1 85.1 0 49.9 32 98.4 68.1 142.3 41.1 50 91.4 94 125.9 120.3 3.2 2.4 7.9 4.2 14 4.2s10.8-1.8 14-4.2c34.5-26.3 84.8-70.4 125.9-120.3 36.2-43.9 68.1-92.4 68.1-142.3 0-47-38.1-85.1-85.1-85.1zM271 87.1c25-34.6 65.2-55.1 107.9-55.1 73.5 0 133.1 59.6 133.1 133.1 0 68.6-42.9 128.9-79.1 172.8-44.1 53.6-97.3 100.1-133.8 127.9-12.3 9.4-27.5 14.1-43.1 14.1s-30.8-4.7-43.1-14.1C176.4 438 123.2 391.5 79.1 338 42.9 294.1 0 233.7 0 165.1 0 91.6 59.6 32 133.1 32 175.8 32 216 52.5 241 87.1l15 20.7 15-20.7z'] }
 import toast from 'react-hot-toast'
 import { useCart } from '../context/CartContext.jsx'
 import { useWishlist } from '../context/WishlistContext.jsx'
 
-const CAT_ICONS = { cookies: faCookieBite, brownies: faLayerGroup, cheesecake: faCakeCandles, tiramisu: faMugHot }
-const LABELS    = { cookies: 'Cookies', brownies: 'Brownies', cheesecake: 'Cheesecake', tiramisu: 'Tiramisu' }
-
-export default function ProductCard({ product }) {
+// `boxUnavailable`: set by lists that already know none of a box's items can be chosen.
+export default function ProductCard({ product, boxUnavailable = false }) {
   const { addToCart, cartItems }          = useCart()
   const { toggleWishlist, isWishlisted } = useWishlist()
   const [qty, setQty]           = useState(0)
   const [boxModal, setBoxModal] = useState(false)
   const [extrasModal, setExtrasModal] = useState(false)
   const allFlavors = useFlavors()
+  const { map: catMap } = useCategories()
+  const category    = catMap[product.category]
+  // Unknown category (shouldn't happen) → keep the product's own settings
+  const allowsFlavors = category ? category.allowsFlavors : true
+  const allowsExtras  = category ? category.allowsExtras  : true
+  const extraIds      = allowsExtras ? (product.extraIds || []) : []
+  const catLabel      = categoryLabel(product.category, catMap)
+  const isMixBox      = product.type === 'box' && boxModeOf(product) === 'mix'
 
   const activePrice   = product.onSale && product.salePrice ? product.salePrice : product.price
   const onSale        = product.onSale && product.salePrice && product.salePrice < product.price
   const discountPct   = onSale ? Math.round((1 - product.salePrice / product.price) * 100) : 0
   const wishlisted    = isWishlisted(product.id)
-  const isUnavailable = !product.available || (typeof product.stock === 'number' && product.stock <= 0)
+  const isUnavailable = boxUnavailable || !product.available || (typeof product.stock === 'number' && product.stock <= 0)
   const maxQty        = typeof product.stock === 'number' && product.stock > 0 ? product.stock : 100
   // Sum across lines — a product with extras can occupy several cart lines
   const inCart        = cartItems.filter(i => i.id === product.id).reduce((s, i) => s + i.quantity, 0)
 
-  const catIcon   = CAT_ICONS[product.category] || faUtensils
+  const catIcon   = categoryIcon(product.category)
   // Bites ALWAYS go through the options modal (required flavor choice); plain
   // products only when they have extras. Boxes have their own flow.
   const usesOptionsModal = product.type === 'bite' ||
-    (product.type !== 'box' && product.extraIds?.length > 0)
-  const flavorNames = (product.flavorIds || [])
+    (product.type !== 'box' && extraIds.length > 0)
+  const flavorNames = (allowsFlavors ? (product.flavorIds || []) : [])
     .map(id => allFlavors.find(f => f.id === id))
     .filter(f => f && f.active !== false)
     .map(f => f.name)
@@ -104,14 +111,14 @@ export default function ProductCard({ product }) {
           {product.type === 'box'
             ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                 <FontAwesomeIcon icon={faBoxOpen} style={{ fontSize: 11 }} />
-                Gift Box · {LABELS[product.category] || product.category}
+                Gift Box · {catLabel}
               </span>
             : product.type === 'bite'
               ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <FontAwesomeIcon icon={faCookieBite} style={{ fontSize: 11 }} />
-                  Bite · {LABELS[product.category] || product.category}
+                  Bite · {catLabel}
                 </span>
-              : (LABELS[product.category] || product.category)
+              : catLabel
           }
         </p>
         <h3 className="product-card-name">{product.name}</h3>
@@ -149,13 +156,13 @@ export default function ProductCard({ product }) {
         )}
 
         {/* Box size hint */}
-        {product.type === 'box' && product.boxSize && (
+        {isMixBox && product.boxSize > 0 && (
           <p style={{ fontSize: 12, color: 'var(--text-light)', marginBottom: 14, display: 'flex', alignItems: 'center', gap: 4 }}>
             <FontAwesomeIcon icon={faBoxOpen} style={{ fontSize: 11 }} />
             {product.boxSize} pieces — choose your flavors
           </p>
         )}
-        {product.type === 'box' && !product.boxSize && (
+        {product.type === 'box' && !isMixBox && (
           <p style={{ fontSize: 12, color: 'var(--text-light)', marginBottom: 14 }}>Single-flavor box — pick your taste</p>
         )}
 
@@ -203,7 +210,7 @@ export default function ProductCard({ product }) {
       </div>
 
       {boxModal && <BoxBuilderModal box={product} onClose={() => setBoxModal(false)} />}
-      {extrasModal && <ExtrasModal product={product} onClose={() => setExtrasModal(false)} />}
+      {extrasModal && <ExtrasModal product={{ ...product, extraIds }} onClose={() => setExtrasModal(false)} />}
     </div>
   )
 }

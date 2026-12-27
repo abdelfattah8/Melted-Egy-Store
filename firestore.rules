@@ -286,6 +286,27 @@ service cloud.firestore {
       allow update: if isAdmin() || promoRedeemForNewOrder(codeId, resource.data, request.resource.data);
     }
 
+    // ── CATEGORIES ─────────────────────────────────────────────────────────
+    // Anyone can read (shop tabs, home, box builder); only an admin writes, and only valid
+    // documents. The document id IS the slug that products store in `category`, so slugs
+    // are unique and can never be changed. Mirrors validateCategory() in categories.js.
+    function validCategory(c, categoryId) {
+      return c.keys().hasAll(['name', 'slug', 'order', 'visible', 'allowsFlavors', 'allowsExtras', 'boxMode'])
+        && c.keys().hasOnly(['name', 'slug', 'order', 'visible', 'allowsFlavors', 'allowsExtras', 'boxMode', 'createdAt', 'updatedAt'])
+        && strRange(c.name, 1, 40)
+        && c.slug == categoryId
+        && strRange(c.slug, 1, 40) && c.slug.matches('^[a-z0-9]+(-[a-z0-9]+)*$')
+        && c.order is int && c.order >= 0
+        && c.visible is bool && c.allowsFlavors is bool && c.allowsExtras is bool
+        && c.boxMode in ['mix', 'single'];
+    }
+
+    match /categories/{categoryId} {
+      allow read:           if true;
+      allow create, update: if isAdmin() && validCategory(request.resource.data, categoryId);
+      allow delete:         if isAdmin();
+    }
+
     // ── FLAVORS / EXTRAS — anyone can read, only admin writes ───────────────
     match /flavors/{flavorId} {
       allow read:  if true;

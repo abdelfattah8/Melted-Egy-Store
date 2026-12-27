@@ -5,6 +5,8 @@ import { faGift, faCircleCheck, faUtensils, faBoxOpen } from '@fortawesome/free-
 import { db } from '../firebase/config.jsx'
 import { getOfferProductIds, getOfferGiftProductIds } from '../utils/offerUtils.js'
 import BoxBuilderModal from './BoxBuilderModal.jsx'
+import { loadCategories } from '../hooks/useCatalog.js'
+import { categoryMap, isCategoryVisible } from '../utils/categories.js'
 
 function effectivePrice(p) {
   return p.onSale && p.salePrice && p.salePrice < p.price ? p.salePrice : p.price
@@ -16,16 +18,22 @@ function getRequiredCount(offer) {
   return 0
 }
 
+// Products of a hidden category are never offered to customers
+async function visibleOnly(list) {
+  const catMap = categoryMap((await loadCategories()).list)
+  return list.filter(p => isCategoryVisible(p.category, catMap))
+}
+
 async function fetchByIds(ids) {
   const snaps = await Promise.all(ids.map(id => getDoc(doc(db, 'products', id))))
-  return snaps
+  return visibleOnly(snaps
     .filter(s => s.exists() && s.data().available !== false)
-    .map(s => ({ id: s.id, ...s.data() }))
+    .map(s => ({ id: s.id, ...s.data() })))
 }
 
 async function fetchAvailable() {
   const snap = await getDocs(query(collection(db, 'products'), where('available', '==', true), limit(300)))
-  return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+  return visibleOnly(snap.docs.map(d => ({ id: d.id, ...d.data() })))
 }
 
 export default function OfferPickerModal({ offer, onConfirm, onCancel }) {

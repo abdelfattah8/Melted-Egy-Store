@@ -2,24 +2,24 @@ import { useEffect, useState } from 'react'
 import { collection, getDocs, addDoc, updateDoc, deleteDoc, doc, writeBatch, query, limit } from 'firebase/firestore'
 import { ref, uploadBytesResumable, getDownloadURL, deleteObject } from 'firebase/storage'
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome'
-import { faPencil, faTag, faTrash, faCamera, faCircleCheck, faCircleXmark, faWandMagicSparkles, faTriangleExclamation, faXmark, faCookieBite, faLayerGroup, faCakeCandles, faMugHot, faUtensils, faBoxOpen, faIceCream, faJarWheat, faArrowUp, faArrowDown } from '@fortawesome/free-solid-svg-icons'
+import { faPencil, faTag, faTrash, faCamera, faCircleCheck, faCircleXmark, faWandMagicSparkles, faTriangleExclamation, faXmark, faCookieBite, faBoxOpen, faIceCream, faJarWheat, faArrowUp, faArrowDown } from '@fortawesome/free-solid-svg-icons'
 import { db, storage } from '../../firebase/config.jsx'
 import { byDisplayOrder } from '../../utils/displayOrder.js'
 import { InlineLoader } from '../../components/Loader.jsx'
 import ConfirmDialog from '../../components/ConfirmDialog.jsx'
+import { DEFAULT_CATEGORIES, toCategory, byCategoryOrder, categoryMap, categoryIcon, categoryLabel, hasAllowedItems } from '../../utils/categories.js'
 import toast from 'react-hot-toast'
 
 const EMPTY      = { name: '', description: '', price: '', category: 'cookies', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false, stock: '', flavorIds: [], extraIds: [] }
-const BOX_EMPTY  = { name: '', description: '', price: '', boxCategory: 'cookies', boxSize: '', stock: '', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false }
+const BOX_EMPTY  = { name: '', description: '', price: '', boxCategory: 'cookies', boxSize: '', allowedProductIds: [], stock: '', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false }
 const BITE_EMPTY = { name: '', description: '', price: '', biteCategory: 'cookies', pieceCount: '', contents: [], stock: '', available: true, imageUrl: '', onSale: false, salePrice: '', isNew: false, extraIds: [] }
+
+// Plain products of a category — the items a box of that category can contain
+const plainOf = (products, cat) => products.filter(p => !p.type && p.category === cat)
 
 // Unique storage path for a product image upload
 const imagePath = file => `products/${Date.now()}_${file.name.replace(/\s/g, '_')}`
 
-const CATEGORIES      = ['cookies', 'brownies', 'cheesecake', 'tiramisu']
-const BITE_CATEGORIES = ['cookies', 'brownies'] // bites only come in these two
-const CAT_ICONS  = { cookies: faCookieBite, brownies: faLayerGroup, cheesecake: faCakeCandles, tiramisu: faMugHot }
-const COUNTING   = ['cookies', 'brownies']
 
 function validate(form) {
   const errs = {}
@@ -51,7 +51,7 @@ function validateBite(form) {
   return errs
 }
 
-function validateBox(form) {
+function validateBox(form, mode) {
   const errs = {}
   if (!form.name.trim())              errs.name  = 'Box name is required'
   if (!form.price || Number(form.price) <= 0) errs.price = 'Enter a valid price'
@@ -59,10 +59,11 @@ function validateBox(form) {
     if (!form.salePrice || Number(form.salePrice) <= 0)       errs.salePrice = 'Enter a valid sale price'
     if (Number(form.salePrice) >= Number(form.price))         errs.salePrice = 'Sale price must be less than original price'
   }
-  if (COUNTING.includes(form.boxCategory)) {
+  if (mode === 'mix') {
     const n = Number(form.boxSize)
     if (!form.boxSize || !Number.isInteger(n) || n < 1) errs.boxSize = 'Enter a valid piece count (e.g. 6)'
   }
+  if (!(form.allowedProductIds || []).length) errs.allowedProductIds = 'Tick at least one item the customer can put in this box'
   if (form.stock !== '' && (isNaN(Number(form.stock)) || Number(form.stock) < 0 || !Number.isInteger(Number(form.stock)))) {
     errs.stock = 'Stock must be a whole number (0 or more)'
   }
@@ -84,6 +85,7 @@ export default function AdminProducts() {
   const [confirmDelete,  setConfirmDelete]       = useState(null)
   const [allFlavors,     setAllFlavors]          = useState([])
   const [allExtras,      setAllExtras]           = useState([])
+  const [categories,     setCategories]          = useState(DEFAULT_CATEGORIES)
 
   async function load() {
     setLoading(true)
@@ -106,23 +108,53 @@ export default function AdminProducts() {
       setAllFlavors(fSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort(byName))
       setAllExtras(eSnap.docs.map(d => ({ id: d.id, ...d.data() })).sort(byName))
     } catch (err) { console.error('Flavors/extras load failed:', err) }
+    // Categories are read fresh here (not from the 10-minute cache); until the
+    // collection has docs the original four are used.
+    try {
+      const cSnap = await getDocs(query(collection(db, 'categories'), limit(200)))
+      if (!cSnap.empty) setCategories(cSnap.docs.map(d => toCategory({ id: d.id, ...d.data() })).sort(byCategoryOrder))
+    } catch (err) { console.warn('Categories load failed — using the default categories:', err?.code || err) }
+  }
+
+  const catMap      = categoryMap(categories)
+  const catOf       = slug => catMap[slug] || { slug, name: categoryLabel(slug, catMap), allowsFlavors: true, allowsExtras: true, boxMode: 'mix' }
+  const firstSlug   = categories[0]?.slug || 'cookies'
+  const biteCats    = categories.filter(c => c.allowsFlavors)
+  // Dropdown options: every category in admin order (+ the item's current one if it's unknown)
+  const catOptions  = current => [...categories, ...(current && !catMap[current] ? [catOf(current)] : [])]
+  const optionLabel = c => `${c.name}${c.visible === false ? ' (hidden)' : ''}`
+
+  // Box form from a box doc. Boxes saved before allowedProductIds existed allowed every
+  // plain product of their category — pre-tick all of them so saving keeps that result.
+  function boxFormFrom(p, overrides = {}) {
+    const cat = p.boxCategory || p.category
+    // Items since deleted or moved to another category are dropped.
+    const allowed = plainOf(products, cat).map(x => x.id).filter(id => !hasAllowedItems(p) || p.allowedProductIds.includes(id))
+    return { name: p.name, description: p.description || '', price: p.price, boxCategory: cat, boxSize: p.boxSize ?? '', allowedProductIds: allowed, stock: p.stock ?? '', available: p.available, imageUrl: p.imageUrl || '', onSale: p.onSale || false, salePrice: p.salePrice || '', isNew: p.isNew || false, ...overrides }
+  }
+
+  function setBoxCategory(e) {
+    const cat = e.target.value
+    // Allowed items belong to one category — switching starts the list over
+    setForm(f => ({ ...f, boxCategory: cat, allowedProductIds: [] }))
+    setErrors(prev => ({ ...prev, allowedProductIds: '', boxSize: '' }))
   }
 
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load(); loadCatalog() }, [])
 
   function openNewProduct() {
-    setFormType('product'); setEditing(null); setForm(EMPTY)
+    setFormType('product'); setEditing(null); setForm({ ...EMPTY, category: firstSlug })
     setImgFile(null); setImgPreview(''); setErrors({}); setUploadProgress(0); setModal(true)
   }
 
   function openNewBox() {
-    setFormType('box'); setEditing(null); setForm(BOX_EMPTY)
+    setFormType('box'); setEditing(null); setForm({ ...BOX_EMPTY, boxCategory: firstSlug })
     setImgFile(null); setImgPreview(''); setErrors({}); setUploadProgress(0); setModal(true)
   }
 
   function openNewBite() {
-    setFormType('bite'); setEditing(null); setForm(BITE_EMPTY)
+    setFormType('bite'); setEditing(null); setForm({ ...BITE_EMPTY, biteCategory: biteCats[0]?.slug || firstSlug })
     setImgFile(null); setImgPreview(''); setErrors({}); setUploadProgress(0); setModal(true)
   }
 
@@ -144,7 +176,7 @@ export default function AdminProducts() {
     setEditing(p)
     if (p.type === 'box') {
       setFormType('box')
-      setForm({ name: p.name, description: p.description || '', price: p.price, boxCategory: p.boxCategory || p.category, boxSize: p.boxSize ?? '', stock: p.stock ?? '', available: p.available, imageUrl: p.imageUrl || '', onSale: p.onSale || false, salePrice: p.salePrice || '', isNew: p.isNew || false })
+      setForm(boxFormFrom(p))
     } else if (p.type === 'bite') {
       setFormType('bite')
       setForm(biteFormFrom(p))
@@ -176,7 +208,7 @@ export default function AdminProducts() {
   }
 
   async function handleSave() {
-    const errs = formType === 'box' ? validateBox(form) : formType === 'bite' ? validateBite(form) : validate(form)
+    const errs = formType === 'box' ? validateBox(form, catOf(form.boxCategory).boxMode) : formType === 'bite' ? validateBite(form) : validate(form)
     setErrors(errs)
     if (Object.keys(errs).length) return
     setSaving(true)
@@ -204,8 +236,9 @@ export default function AdminProducts() {
           salePrice: form.onSale ? Number(form.salePrice) : null,
           isNew: form.isNew,
           stock: form.stock !== '' ? Number(form.stock) : null,
-          // No admin-assigned flavors — the customer picks ONE flavor at purchase
-          extraIds: form.extraIds || [],
+          // No admin-assigned flavors — the customer picks ONE flavor at purchase.
+          // Extras only when the category allows them.
+          extraIds: catOf(form.biteCategory).allowsExtras ? (form.extraIds || []) : [],
           updatedAt: new Date(),
         }
       } else if (formType === 'box') {
@@ -216,7 +249,11 @@ export default function AdminProducts() {
           price: Number(form.price),
           category: form.boxCategory,
           boxCategory: form.boxCategory,
-          boxSize: COUNTING.includes(form.boxCategory) ? Number(form.boxSize) : null,
+          // 'mix': customer fills boxSize pieces; 'single': picks exactly one item
+          boxMode: catOf(form.boxCategory).boxMode,
+          boxSize: catOf(form.boxCategory).boxMode === 'mix' ? Number(form.boxSize) : null,
+          // The items the customer may choose from (checked again at checkout)
+          allowedProductIds: form.allowedProductIds,
           available: form.available,
           imageUrl: imageUrl || '',
           onSale: form.onSale,
@@ -231,7 +268,9 @@ export default function AdminProducts() {
           category: form.category, available: form.available, imageUrl: imageUrl || '',
           onSale: form.onSale, salePrice: form.onSale ? Number(form.salePrice) : null,
           isNew: form.isNew, stock: form.stock !== '' ? Number(form.stock) : null,
-          flavorIds: form.flavorIds || [], extraIds: form.extraIds || [],
+          // Flavors / extras only when the category allows them
+          flavorIds: catOf(form.category).allowsFlavors ? (form.flavorIds || []) : [],
+          extraIds:  catOf(form.category).allowsExtras  ? (form.extraIds  || []) : [],
           updatedAt: new Date(),
         }
       }
@@ -314,7 +353,7 @@ export default function AdminProducts() {
       setEditing(p)
       if (p.type === 'box') {
         setFormType('box')
-        setForm({ name: p.name, description: p.description || '', price: p.price, boxCategory: p.boxCategory || p.category, boxSize: p.boxSize ?? '', stock: p.stock ?? '', available: p.available, imageUrl: p.imageUrl || '', onSale: true, salePrice: '', isNew: p.isNew || false })
+        setForm(boxFormFrom(p, { onSale: true, salePrice: '' }))
       } else if (p.type === 'bite') {
         setFormType('bite')
         setForm(biteFormFrom(p, { onSale: true, salePrice: '' }))
@@ -334,7 +373,9 @@ export default function AdminProducts() {
   })
   const discountPct = (p) => p.onSale && p.salePrice ? Math.round((1 - p.salePrice / p.price) * 100) : 0
 
-  const isBoxCounting = COUNTING.includes(form.boxCategory)
+  const isBoxCounting = catOf(form.boxCategory).boxMode === 'mix'
+  // Which category's rules apply to the open form (flavors / extras pickers)
+  const formCat = catOf(formType === 'bite' ? form.biteCategory : form.category)
 
   return (
     <>
@@ -372,7 +413,7 @@ export default function AdminProducts() {
                 <tr><td colSpan={9} style={{ textAlign: 'center', padding: 48, color: 'var(--text-light)' }}>No products yet. Add your first one!</td></tr>
               )}
               {products.map((p, i) => {
-                const catIcon  = CAT_ICONS[p.category] || faUtensils
+                const catIcon  = categoryIcon(p.category)
                 const isBox    = p.type === 'box'
                 const isBite   = p.type === 'bite'
                 return (
@@ -417,8 +458,9 @@ export default function AdminProducts() {
                       )}
                       {p.name}
                     </td>
-                    <td data-label="Category" style={{ textTransform: 'capitalize' }}>
-                      {p.category}
+                    <td data-label="Category">
+                      {categoryLabel(p.category, catMap)}
+                      {catMap[p.category]?.visible === false && <span style={{ fontSize: 11, color: '#C62828', display: 'block' }}>category hidden</span>}
                       {isBox && p.boxSize && <span style={{ fontSize: 11, color: 'var(--text-light)', display: 'block' }}>{p.boxSize} pcs</span>}
                       {isBite && p.pieceCount && <span style={{ fontSize: 11, color: 'var(--text-light)', display: 'block' }}>{p.pieceCount} pcs</span>}
                     </td>
@@ -512,8 +554,8 @@ export default function AdminProducts() {
                   </div>
                   <div className="form-group">
                     <label className="form-label">Box Category *</label>
-                    <select value={form.boxCategory} onChange={set('boxCategory')}>
-                      {CATEGORIES.map(c => <option key={c} value={c}>{c.charAt(0).toUpperCase() + c.slice(1)}</option>)}
+                    <select value={form.boxCategory} onChange={setBoxCategory}>
+                      {catOptions(form.boxCategory).map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
                     </select>
                   </div>
                 </div>
@@ -527,12 +569,54 @@ export default function AdminProducts() {
                   </div>
                 )}
 
+                {/* Allowed items — the admin decides what can go in this box */}
+                <div className="form-group">
+                  <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <FontAwesomeIcon icon={faBoxOpen} style={{ fontSize: 13, color: 'var(--brown)' }} /> Items allowed in this box *
+                    <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>— tick one or more {catOf(form.boxCategory).name.toLowerCase()} products</span>
+                  </label>
+                  {plainOf(products, form.boxCategory).length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-light)' }}>No {catOf(form.boxCategory).name.toLowerCase()} products yet — add products in this category first.</div>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', gap: 12, marginBottom: 8, fontSize: 12 }}>
+                        <button type="button" onClick={() => { setForm(f => ({ ...f, allowedProductIds: plainOf(products, f.boxCategory).map(x => x.id) })); setErrors(prev => ({ ...prev, allowedProductIds: '' })) }} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--brown)', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline', fontFamily: 'Poppins,sans-serif' }}>Select all</button>
+                        <button type="button" onClick={() => setForm(f => ({ ...f, allowedProductIds: [] }))} style={{ background: 'none', border: 'none', padding: 0, color: 'var(--text-light)', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline', fontFamily: 'Poppins,sans-serif' }}>Clear</button>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, maxHeight: 260, overflowY: 'auto', padding: 2 }}>
+                        {plainOf(products, form.boxCategory).map(x => {
+                          const checked = (form.allowedProductIds || []).includes(x.id)
+                          const out     = x.available === false || (typeof x.stock === 'number' && x.stock <= 0)
+                          return (
+                            <label key={x.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 8, borderRadius: 8, cursor: 'pointer', border: checked ? '1.5px solid var(--brown)' : '1.5px solid var(--border)', background: checked ? 'var(--cream)' : 'white', fontSize: 12, fontWeight: 600 }}>
+                              <input type="checkbox" checked={checked} onChange={() => { toggleId('allowedProductIds', x.id); setErrors(prev => ({ ...prev, allowedProductIds: '' })) }} style={{ width: 'auto', margin: 0 }} />
+                              {x.imageUrl
+                                ? <img src={x.imageUrl} alt="" loading="lazy" style={{ width: 32, height: 32, objectFit: 'cover', borderRadius: 6, flexShrink: 0 }} />
+                                : <span style={{ width: 32, height: 32, borderRadius: 6, background: 'var(--cream)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}><FontAwesomeIcon icon={categoryIcon(x.category)} style={{ fontSize: 14, color: 'var(--brown-light)' }} /></span>}
+                              <span style={{ lineHeight: 1.3 }}>
+                                {x.name}
+                                {out && <span style={{ display: 'block', fontSize: 10, color: '#C62828', fontWeight: 500 }}>hidden / out of stock</span>}
+                              </span>
+                            </label>
+                          )
+                        })}
+                      </div>
+                    </>
+                  )}
+                  {errors.allowedProductIds && <div className="field-error"><FontAwesomeIcon icon={faTriangleExclamation} style={{ fontSize: 12 }} /> {errors.allowedProductIds}</div>}
+                </div>
+
                 {/* Info hint */}
                 <div style={{ background: 'var(--cream)', borderRadius: 'var(--radius-sm)', padding: '10px 14px', fontSize: 13, color: 'var(--text-light)', marginBottom: 18, display: 'flex', alignItems: 'center', gap: 7 }}>
                   <FontAwesomeIcon icon={faBoxOpen} style={{ fontSize: 13, color: 'var(--brown-light)', flexShrink: 0 }} />
-                  {isBoxCounting
-                    ? `Customer picks exactly ${form.boxSize || '?'} pieces of ${form.boxCategory} flavors to fill this box.`
-                    : `Customer picks exactly one ${form.boxCategory} flavor.`}
+                  {(form.allowedProductIds || []).length === 1
+                    ? (isBoxCounting
+                        ? `Only one item allowed — the box is pre-filled with ${form.boxSize || '?'} × ${products.find(x => x.id === form.allowedProductIds[0])?.name || 'it'}; the customer just adds it to the cart.`
+                        : `Only one item allowed — it's pre-selected; the customer just adds it to the cart.`)
+                    : isBoxCounting
+                      ? `Customer picks exactly ${form.boxSize || '?'} pieces from the ticked items (repeats allowed).`
+                      : `Customer picks exactly one of the ticked items.`}
+                  {' '}Only visible, in-stock items are offered.
                 </div>
               </>
             ) : formType === 'bite' ? (
@@ -546,8 +630,10 @@ export default function AdminProducts() {
                   <div className="form-group">
                     <label className="form-label">Category *</label>
                     <select value={form.biteCategory} onChange={setBiteCategory}>
-                      {BITE_CATEGORIES.map(c => <option key={c} value={c}>{c.charAt(0).toUpperCase() + c.slice(1)}</option>)}
+                      {[...biteCats, ...(form.biteCategory && !biteCats.some(c => c.slug === form.biteCategory) ? [catOf(form.biteCategory)] : [])]
+                        .map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
                     </select>
+                    <div style={{ fontSize: 11, color: 'var(--text-light)', marginTop: 4 }}>Bites need a category that allows flavors (the customer picks one).</div>
                   </div>
                 </div>
 
@@ -562,10 +648,10 @@ export default function AdminProducts() {
                 <div className="form-group">
                   <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <FontAwesomeIcon icon={faCookieBite} style={{ fontSize: 13, color: 'var(--brown)' }} /> Contents
-                    <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>— optional: which {form.biteCategory} products it consists of</span>
+                    <span style={{ fontSize: 11, color: 'var(--text-light)', fontWeight: 400 }}>— optional: which {catOf(form.biteCategory).name.toLowerCase()} products it consists of</span>
                   </label>
                   {products.filter(p => !p.type && p.category === form.biteCategory).length === 0 ? (
-                    <div style={{ fontSize: 12, color: 'var(--text-light)' }}>No {form.biteCategory} products yet — you can still define the bite by name and description alone.</div>
+                    <div style={{ fontSize: 12, color: 'var(--text-light)' }}>No {catOf(form.biteCategory).name.toLowerCase()} products yet — you can still define the bite by name and description alone.</div>
                   ) : (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                       {products.filter(p => !p.type && p.category === form.biteCategory).map(p => {
@@ -591,7 +677,7 @@ export default function AdminProducts() {
                 <div className="form-group">
                   <label className="form-label">Category *</label>
                   <select value={form.category} onChange={set('category')}>
-                    {CATEGORIES.map(c => <option key={c} value={c}>{c.charAt(0).toUpperCase() + c.slice(1)}</option>)}
+                    {catOptions(form.category).map(c => <option key={c.slug} value={c.slug}>{optionLabel(c)}</option>)}
                   </select>
                 </div>
               </div>
@@ -607,7 +693,7 @@ export default function AdminProducts() {
 
             {/* Flavors — plain products only (boxes have their own picker; bite customers
                 choose ONE flavor from the flavors list when adding to cart) */}
-            {formType === 'product' && (
+            {formType === 'product' && formCat.allowsFlavors && (
                 <div className="form-group">
                   <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <FontAwesomeIcon icon={faIceCream} style={{ fontSize: 13, color: 'var(--brown)' }} /> Flavors
@@ -631,8 +717,8 @@ export default function AdminProducts() {
                 </div>
             )}
 
-            {/* Extras — products and bites */}
-            {formType !== 'box' && (
+            {/* Extras — products and bites, only when the category allows them */}
+            {formType !== 'box' && formCat.allowsExtras && (
                 <div className="form-group">
                   <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <FontAwesomeIcon icon={faJarWheat} style={{ fontSize: 13, color: 'var(--brown)' }} /> Available Extras
